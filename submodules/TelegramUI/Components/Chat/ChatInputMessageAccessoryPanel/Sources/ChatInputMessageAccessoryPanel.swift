@@ -15,6 +15,7 @@ import PhotoResources
 import TextFormat
 import CompositeTextNode
 import ChatInterfaceState
+import TelegramNotices
 
 private func generateCloseIcon() -> UIImage {
     return generateImage(CGSize(width: 12.0, height: 12.0), contextGenerator: { size, context in
@@ -32,68 +33,76 @@ private func generateCloseIcon() -> UIImage {
     })!.withRenderingMode(.alwaysTemplate)
 }
 
-private func textStringForForwardedMessage(_ message: EngineMessage, strings: PresentationStrings) -> (text: String, entities: [MessageTextEntity], isMedia: Bool) {
+private func textStringForForwardedMessage(_ message: EngineMessage, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, hideCaptions: Bool) -> (text: NSAttributedString, entities: [MessageTextEntity], isMedia: Bool) {
+    if let richText = message.richText {
+        return (richText.instantPage.previewAttributedText(strings: strings, dateTimeFormat: dateTimeFormat, associatedMedia: { message.associatedMedia[$0].map(EngineMedia.init) }), [], false)
+    }
+    if !hideCaptions, !message.text.isEmpty, message.media.contains(where: { $0 is TelegramMediaImage || $0 is TelegramMediaFile }) {
+        return (NSAttributedString(string: message.text), message._asMessage().textEntitiesAttribute?.entities ?? [], false)
+    }
     for media in message.media {
         switch media {
         case _ as TelegramMediaImage:
-            return (strings.Message_Photo, [], true)
+            return (NSAttributedString(string: strings.Message_Photo), [], true)
         case let file as TelegramMediaFile:
             if file.isVideoSticker || file.isAnimatedSticker {
-                return (strings.Message_Sticker, [], true)
+                return (NSAttributedString(string: strings.Message_Sticker), [], true)
             }
             var fileName: String = strings.Message_File
             for attribute in file.attributes {
                 switch attribute {
                 case .Sticker:
-                    return (strings.Message_Sticker, [], true)
+                    return (NSAttributedString(string: strings.Message_Sticker), [], true)
                 case let .FileName(name):
                     fileName = name
                 case let .Audio(isVoice, _, title, performer, _):
                     if isVoice {
-                        return (strings.Message_Audio, [], true)
+                        return (NSAttributedString(string: strings.Message_Audio), [], true)
                     } else {
                         if let title = title, let performer = performer, !title.isEmpty, !performer.isEmpty {
-                            return (title + " — " + performer, [], true)
+                            return (NSAttributedString(string: title + " — " + performer), [], true)
                         } else if let title = title, !title.isEmpty {
-                            return (title, [], true)
+                            return (NSAttributedString(string: title), [], true)
                         } else if let performer = performer, !performer.isEmpty {
-                            return (performer, [], true)
+                            return (NSAttributedString(string: performer), [], true)
                         } else {
-                            return (strings.Message_Audio, [], true)
+                            return (NSAttributedString(string: strings.Message_Audio), [], true)
                         }
                     }
                 case .Video:
                     if file.isAnimated {
-                        return (strings.Message_Animation, [], true)
+                        return (NSAttributedString(string: strings.Message_Animation), [], true)
                     } else {
-                        return (strings.Message_Video, [], true)
+                        return (NSAttributedString(string: strings.Message_Video), [], true)
                     }
                 default:
                     break
                 }
             }
-            return (fileName, [], true)
+            return (NSAttributedString(string: fileName), [], true)
         case _ as TelegramMediaContact:
-            return (strings.Message_Contact, [], true)
+            return (NSAttributedString(string: strings.Message_Contact), [], true)
         case let game as TelegramMediaGame:
-            return (game.title, [], true)
+            return (NSAttributedString(string: game.title), [], true)
         case _ as TelegramMediaMap:
-            return (strings.Message_Location, [], true)
+            return (NSAttributedString(string: strings.Message_Location), [], true)
         case _ as TelegramMediaAction:
-            return ("", [], true)
+            return (NSAttributedString(), [], true)
         case _ as TelegramMediaPoll:
-            return (strings.ForwardedPolls(1), [], true)
+            return (NSAttributedString(string: strings.ForwardedPolls(1)), [], true)
         case let todo as TelegramMediaTodo:
-            return (todo.text, [], true)
+            return (NSAttributedString(string: todo.text), [], true)
+        case _ as TelegramMediaWidget where message.text.isEmpty:
+            return (NSAttributedString(string: strings.Message_Widget), [], true)
         case let dice as TelegramMediaDice:
-            return (dice.emoji, [], true)
+            return (NSAttributedString(string: dice.emoji), [], true)
         case let invoice as TelegramMediaInvoice:
-            return (invoice.title, [], true)
+            return (NSAttributedString(string: invoice.title), [], true)
         default:
             break
         }
     }
-    return (message.text, message._asMessage().textEntitiesAttribute?.entities ?? [], false)
+    return (NSAttributedString(string: message.text), message._asMessage().textEntitiesAttribute?.entities ?? [], false)
 }
 
 public final class ChatInputMessageAccessoryPanel: Component {
@@ -222,6 +231,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
     let contents: Contents
     let chatPeerId: EnginePeer.Id?
     let action: ((UIView) -> Void)?
+    let longPressAction: ((UIView) -> Void)?
     let dismiss: (UIView) -> Void
 
     public init(
@@ -229,12 +239,14 @@ public final class ChatInputMessageAccessoryPanel: Component {
         contents: Contents,
         chatPeerId: EnginePeer.Id?,
         action: ((UIView) -> Void)?,
+        longPressAction: ((UIView) -> Void)? = nil,
         dismiss: @escaping (UIView) -> Void
     ) {
         self.context = context
         self.contents = contents
         self.chatPeerId = chatPeerId
         self.action = action
+        self.longPressAction = longPressAction
         self.dismiss = dismiss
     }
 
@@ -251,17 +263,25 @@ public final class ChatInputMessageAccessoryPanel: Component {
         if (lhs.action == nil) != (rhs.action == nil) {
             return false
         }
+        if (lhs.longPressAction == nil) != (rhs.longPressAction == nil) {
+            return false
+        }
         return true
     }
     
     public final class View: UIView, ChatInputAccessoryPanelView {
         private let closeButton: HighlightTrackingButton
         private let closeButtonIcon: GlassBackgroundView.ContentImageView
+        private let longPressGestureRecognizer: UILongPressGestureRecognizer
         
         private let lineView: UIImageView
+        private let imageNode: TransformImageNode
+        private var previousMediaReference: AnyMediaReference?
         private let titleNode: CompositeTextNode
         private let text = ComponentView<Empty>()
         private let tintText = ComponentView<Empty>()
+        private let hintText = ComponentView<Empty>()
+        private let hintTintText = ComponentView<Empty>()
         
         public let contentTintView: UIView
         
@@ -273,18 +293,23 @@ public final class ChatInputMessageAccessoryPanel: Component {
         private var messages: [EngineMessage] = []
         private var contentDisposable: Disposable?
         
+        private var optionsHintDisposable: Disposable?
+        private var optionsHintTimer: SwiftSignalKit.Timer?
+        private var isOptionsHintVisible: Bool = false
+        private var isOptionsHintDisabled: Bool = false
+        
         private var inlineTextStarImage: UIImage?
         private var inlineTextTonImage: (UIImage, UIColor)?
         
         public var transitionData: ChatInputAccessoryPanelTransitionData? {
-            guard let textView = self.text.view else {
+            guard let textView = self.isOptionsHintVisible ? self.hintText.view : self.text.view else {
                 return nil
             }
             return ChatInputAccessoryPanelTransitionData(
                 titleView: self.titleNode.view,
                 textView: textView,
                 lineView: self.lineView,
-                imageView: nil
+                imageView: self.imageNode.isHidden ? nil : self.imageNode.view
             )
         }
         
@@ -295,13 +320,19 @@ public final class ChatInputMessageAccessoryPanel: Component {
             
             self.closeButton = HighlightTrackingButton()
             self.closeButtonIcon = GlassBackgroundView.ContentImageView()
+            self.longPressGestureRecognizer = UILongPressGestureRecognizer()
             
             self.lineView = UIImageView()
+            self.imageNode = TransformImageNode()
+            self.imageNode.contentAnimations = [.subsequentUpdates]
+            self.imageNode.isHidden = true
             self.titleNode = CompositeTextNode()
+            self.titleNode.displaysAsynchronously = false
             
             super.init(frame: frame)
             
             self.addSubview(self.lineView)
+            self.addSubview(self.imageNode.view)
             self.addSubview(self.titleNode.view)
             
             self.addSubview(self.closeButtonIcon)
@@ -311,6 +342,10 @@ public final class ChatInputMessageAccessoryPanel: Component {
             self.closeButton.addTarget(self, action: #selector(self.closeButtonPressed), for: .touchUpInside)
             
             self.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.tapGesture(_:))))
+
+            self.longPressGestureRecognizer.addTarget(self, action: #selector(self.longPressGesture(_:)))
+            self.longPressGestureRecognizer.isEnabled = false
+            self.addGestureRecognizer(self.longPressGestureRecognizer)
         }
         
         required public init?(coder: NSCoder) {
@@ -319,6 +354,8 @@ public final class ChatInputMessageAccessoryPanel: Component {
         
         deinit {
             self.contentDisposable?.dispose()
+            self.optionsHintDisposable?.dispose()
+            self.optionsHintTimer?.invalidate()
         }
         
         @objc private func tapGesture(_ recognizer: UITapGestureRecognizer) {
@@ -326,10 +363,80 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 return
             }
             if case .ended = recognizer.state {
+                if component.action != nil {
+                    self.hideOptionsHint()
+                }
                 component.action?(self)
             }
         }
         
+        // As the pre-glass reply and forward panels did, the panels show the message preview first and, 3 seconds after
+        // they appear, "Tap here for reply/forward options" in its place, until the panel is tapped; at most 3 times in
+        // total. Opening the options sets the counter to 3 (the panel's action, in ChatInterfaceStateAccessoryPanels),
+        // so it never shows again after that.
+        private func startOptionsHintIfNeeded(component: ChatInputMessageAccessoryPanel) {
+            let accountManager = component.context.sharedContext.accountManager
+            let getCount: Signal<Int32, NoError>
+            let incrementCount: Signal<Int, NoError>
+            switch component.contents {
+            case .reply:
+                getCount = ApplicationSpecificNotice.getChatReplyOptionsTip(accountManager: accountManager)
+                incrementCount = ApplicationSpecificNotice.incrementChatReplyOptionsTip(accountManager: accountManager)
+            case .forward:
+                getCount = ApplicationSpecificNotice.getChatForwardOptionsTip(accountManager: accountManager)
+                incrementCount = ApplicationSpecificNotice.incrementChatForwardOptionsTip(accountManager: accountManager)
+            case .edit, .linkPreview, .suggestPost:
+                return
+            }
+            self.optionsHintDisposable = (getCount
+            |> take(1)
+            |> deliverOnMainQueue).startStrict(next: { [weak self] count in
+                guard let self, count < 3, !self.isOptionsHintDisabled else {
+                    return
+                }
+                self.optionsHintTimer?.invalidate()
+                let timer = SwiftSignalKit.Timer(timeout: 3.0, repeat: false, completion: { [weak self] in
+                    // A panel no longer in a window (its chat closed within the 3 seconds) shows nothing and uses up no show.
+                    guard let self, !self.isOptionsHintDisabled, self.window != nil else {
+                        return
+                    }
+                    self.optionsHintTimer = nil
+                    // Counted when shown: a panel closed within the 3 seconds does not use up a show.
+                    let _ = incrementCount.startStandalone()
+
+                    self.isOptionsHintVisible = true
+                    if !self.isUpdating {
+                        self.state?.updated(transition: .easeInOut(duration: 0.3), isLocal: true)
+                    }
+                }, queue: Queue.mainQueue())
+                self.optionsHintTimer = timer
+                timer.start()
+            })
+        }
+
+        private func hideOptionsHint() {
+            self.isOptionsHintDisabled = true
+            self.optionsHintDisposable?.dispose()
+            self.optionsHintDisposable = nil
+            self.optionsHintTimer?.invalidate()
+            self.optionsHintTimer = nil
+            if self.isOptionsHintVisible {
+                self.isOptionsHintVisible = false
+                if !self.isUpdating {
+                    self.state?.updated(transition: .easeInOut(duration: 0.3), isLocal: true)
+                }
+            }
+        }
+        
+        @objc private func longPressGesture(_ recognizer: UILongPressGestureRecognizer) {
+            guard let component = self.component else {
+                return
+            }
+            if case .began = recognizer.state {
+                component.longPressAction?(self)
+            }
+        }
+
         @objc private func closeButtonPressed() {
             guard let component = self.component else {
                 return
@@ -381,9 +488,15 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 }
             }
             
+            let isFirstUpdate = self.component == nil
+            
             self.component = component
             self.state = state
             self.environment = environment
+            if isFirstUpdate {
+                self.startOptionsHintIfNeeded(component: component)
+            }
+            self.longPressGestureRecognizer.isEnabled = component.longPressAction != nil
             
             if self.closeButtonIcon.image == nil {
                 self.closeButtonIcon.image = generateCloseIcon()
@@ -420,6 +533,11 @@ public final class ChatInputMessageAccessoryPanel: Component {
             
             var textString: NSAttributedString
             var isPhoto = false
+            var thumbnailMediaReference: AnyMediaReference?
+            var thumbnailDimensions: CGSize?
+            var isRoundThumbnail = false
+            var thumbnailHasSpoiler = false
+            var thumbnailPeerId: EnginePeer.Id?
             if self.messages.count == 1, let message = self.messages.first {
                 var text = ""
                 let effectiveMessage = message
@@ -437,62 +555,31 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 )
                 text = attributedText.string
                 
-                var updatedMediaReference: AnyMediaReference?
-                var imageDimensions: CGSize?
                 if !message._asMessage().containsSecretMedia {
-                    var candidateMediaReference: AnyMediaReference?
                     for media in message.media {
-                        if media is TelegramMediaImage || media is TelegramMediaFile {
-                            candidateMediaReference = .message(message: MessageReference(message._asMessage()), media: media)
+                        if let image = media as? TelegramMediaImage {
+                            thumbnailMediaReference = .message(message: MessageReference(message._asMessage()), media: image)
+                            if let representation = largestRepresentationForPhoto(image) {
+                                thumbnailDimensions = representation.dimensions.cgSize
+                            }
+                            break
+                        } else if let file = media as? TelegramMediaFile {
+                            thumbnailMediaReference = .message(message: MessageReference(message._asMessage()), media: file)
+                            isRoundThumbnail = file.isInstantVideo
+                            if let representation = largestImageRepresentation(file.previewRepresentations), !file.isSticker && !file.isAnimatedSticker {
+                                thumbnailDimensions = representation.dimensions.cgSize
+                            }
                             break
                         }
                     }
-                    
-                    if let imageReference = candidateMediaReference?.concrete(TelegramMediaImage.self) {
-                        updatedMediaReference = imageReference.abstract
-                        if let representation = largestRepresentationForPhoto(imageReference.media) {
-                            imageDimensions = representation.dimensions.cgSize
-                        }
-                    } else if let fileReference = candidateMediaReference?.concrete(TelegramMediaFile.self) {
-                        updatedMediaReference = fileReference.abstract
-                        if !fileReference.media.isInstantVideo, let representation = largestImageRepresentation(fileReference.media.previewRepresentations), !fileReference.media.isSticker {
-                            imageDimensions = representation.dimensions.cgSize
-                        }
-                    }
                 }
-                
-                /*let imageNodeLayout = self.imageNode.asyncLayout()
-                 var applyImage: (() -> Void)?
-                 if let imageDimensions = imageDimensions {
-                 let boundingSize = CGSize(width: 35.0, height: 35.0)
-                 applyImage = imageNodeLayout(TransformImageArguments(corners: ImageCorners(radius: 2.0), imageSize: imageDimensions.aspectFilled(boundingSize), boundingSize: boundingSize, intrinsicInsets: UIEdgeInsets()))
-                 }
-                 
-                 var mediaUpdated = false
-                 if let updatedMediaReference = updatedMediaReference, let previousMediaReference = self.previousMediaReference {
-                 mediaUpdated = !updatedMediaReference.media.isEqual(to: previousMediaReference.media)
-                 } else if (updatedMediaReference != nil) != (self.previousMediaReference != nil) {
-                 mediaUpdated = true
-                 }
-                 self.previousMediaReference = updatedMediaReference*/
-                
-                let hasSpoiler = message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute })
-                
-                var updateImageSignal: Signal<(TransformImageArguments) -> DrawingContext?, NoError>?
-                let _ = updateImageSignal
-                if let updatedMediaReference = updatedMediaReference, imageDimensions != nil {
-                    if let imageReference = updatedMediaReference.concrete(TelegramMediaImage.self) {
-                        updateImageSignal = chatMessagePhotoThumbnail(account: component.context.account, userLocation: MediaResourceUserLocation.peer(message.id.peerId), photoReference: imageReference, blurred: hasSpoiler)
-                        isPhoto = true
-                    } else if let fileReference = updatedMediaReference.concrete(TelegramMediaFile.self) {
-                        if fileReference.media.isVideo {
-                            updateImageSignal = chatMessageVideoThumbnail(account: component.context.account, userLocation: MediaResourceUserLocation.peer(message.id.peerId), fileReference: fileReference, blurred: hasSpoiler)
-                        } else if let iconImageRepresentation = smallestImageRepresentation(fileReference.media.previewRepresentations) {
-                            updateImageSignal = chatWebpageSnippetFile(account: component.context.account, userLocation: MediaResourceUserLocation.peer(message.id.peerId), mediaReference: fileReference.abstract, representation: iconImageRepresentation)
-                        }
-                    }
-                } else {
-                    updateImageSignal = .single({ _ in return nil })
+                if thumbnailDimensions == nil {
+                    thumbnailMediaReference = nil
+                }
+                thumbnailHasSpoiler = message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute })
+                thumbnailPeerId = message.id.peerId
+                if thumbnailMediaReference?.concrete(TelegramMediaImage.self) != nil {
+                    isPhoto = true
                 }
                 
                 let isMedia: Bool
@@ -512,7 +599,9 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 
                 let textFont = Font.regular(14.0)
                 let messageText: NSAttributedString
-                if isText {
+                if isText, message.richText != nil {
+                    messageText = styleInstantPagePreview(attributedText, font: textFont, italicFont: Font.italic(14.0), textColor: environment.theme.chat.inputPanel.primaryTextColor)
+                } else if isText {
                     let entities = (message._asMessage().textEntitiesAttribute?.entities ?? []).filter { entity in
                         switch entity.type {
                         case .Spoiler, .CustomEmoji:
@@ -556,6 +645,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
                     titleStringValue = environment.strings.Conversation_EditingMessagePanelTitle
                 }
                 titleText = [.text(NSAttributedString(string: titleStringValue, font: Font.medium(14.0), textColor: environment.theme.chat.inputPanel.panelControlAccentColor))]
+                textString = renderInstantPagePreviewIcons(textString, font: Font.regular(14.0), textColor: environment.theme.chat.inputPanel.primaryTextColor)
             case let .reply(reply):
                 if let peer = self.messages.first?.peers[reply.id.peerId] as? TelegramChannel, case .broadcast = peer.info {
                     let icon: UIImage?
@@ -575,7 +665,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
                             if nameRange.range.lowerBound != 0 {
                                 titleText.append(.text(NSAttributedString(string: rawNsString.substring(with: NSRange(location: 0, length: nameRange.range.lowerBound)), font: Font.medium(14.0), textColor: environment.theme.chat.inputPanel.panelControlAccentColor)))
                             }
-                            titleText.append(.icon(icon))
+                            titleText.append(.icon(icon, .zero))
                             titleText.append(.text(NSAttributedString(string: peer.debugDisplayTitle, font: Font.medium(14.0), textColor: environment.theme.chat.inputPanel.panelControlAccentColor)))
                             
                             if nameRange.range.upperBound != rawNsString.length {
@@ -611,7 +701,12 @@ public final class ChatInputMessageAccessoryPanel: Component {
                         titleText = [.text(NSAttributedString(string: string, font: Font.medium(14.0), textColor: environment.theme.chat.inputPanel.panelControlAccentColor))]
                     }
                     
-                    if reply.id.peerId != component.chatPeerId {
+                    if reply.id.namespace == Namespaces.Message.EphemeralLocal {
+                        let icon = UIImage(bundleImageName: "Chat/Message/Hidden")
+                        if let iconImage = generateTintedImage(image: icon, color: environment.theme.chat.inputPanel.panelControlAccentColor) {
+                            titleText.insert(.icon(iconImage, CGPoint(x: 0.0, y: -4.0 + UIScreenPixel)), at: 0)
+                        }
+                    } else if reply.id.peerId != component.chatPeerId {
                         if let peer = self.messages.first?.peers[reply.id.peerId], (peer is TelegramChannel || peer is TelegramGroup) {
                             let icon: UIImage?
                             if let channel = peer as? TelegramChannel, case .broadcast = channel.info {
@@ -620,7 +715,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
                                 icon = UIImage(bundleImageName: "Chat/Input/Accessory Panels/PanelTextGroupIcon")
                             }
                             if let iconImage = generateTintedImage(image: icon, color: environment.theme.chat.inputPanel.panelControlAccentColor) {
-                                titleText.append(.icon(iconImage))
+                                titleText.append(.icon(iconImage, .zero))
                                 titleText.append(.text(NSAttributedString(string: peer.debugDisplayTitle, font: Font.medium(14.0), textColor: environment.theme.chat.inputPanel.panelControlAccentColor)))
                             }
                         }
@@ -640,6 +735,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
                         }
                     }
                 }
+                textString = renderInstantPagePreviewIcons(textString, font: Font.regular(14.0), textColor: environment.theme.chat.inputPanel.primaryTextColor)
             case let .forward(forward):
                 var title = ""
                 var authors = ""
@@ -662,11 +758,11 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 
                 if self.messages.count == 1 {
                     title = environment.strings.Conversation_ForwardOptions_ForwardTitleSingle
-                    let (string, entities, _) = textStringForForwardedMessage(messages[0], strings: environment.strings)
+                    let (string, entities, _) = textStringForForwardedMessage(messages[0], strings: environment.strings, dateTimeFormat: environment.dateTimeFormat, hideCaptions: forward.forwardOptionsState?.hideCaptions == true)
                     
                     text = NSMutableAttributedString(attributedString: NSAttributedString(string: "\(authors): ", font: Font.regular(14.0), textColor: secondaryTextColor))
                     
-                    let additionalText = NSMutableAttributedString(attributedString: NSAttributedString(string: string, font: Font.regular(14.0), textColor: secondaryTextColor))
+                    let additionalText = NSMutableAttributedString(attributedString: styleInstantPagePreview(string, font: Font.regular(14.0), italicFont: Font.italic(14.0), textColor: secondaryTextColor))
                     for entity in entities {
                         switch entity.type {
                         case let .CustomEmoji(_, fileId):
@@ -679,7 +775,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
                         }
                     }
                     
-                    text.append(additionalText)
+                    text.append(renderInstantPagePreviewIcons(additionalText, font: Font.regular(14.0), textColor: secondaryTextColor))
                 } else {
                     title = environment.strings.Conversation_ForwardOptions_ForwardTitle(Int32(messages.count))
                     text = NSMutableAttributedString(attributedString: NSAttributedString(string: environment.strings.Conversation_ForwardFrom(authors).string, font: Font.regular(14.0), textColor: secondaryTextColor))
@@ -688,6 +784,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 if forward.forwardOptionsState?.hideNames == true {
                     text = NSMutableAttributedString(attributedString: NSAttributedString(string: environment.strings.Conversation_ForwardOptions_SenderNamesRemoved, font: Font.regular(14.0), textColor: secondaryTextColor))
                 }
+                text = NSMutableAttributedString(attributedString: renderInstantPagePreviewIcons(text, font: Font.regular(14.0), textColor: secondaryTextColor))
                 
                 titleText = [.text(NSAttributedString(string: title, font: Font.medium(14.0), textColor: environment.theme.chat.inputPanel.panelControlAccentColor))]
                 textString = text
@@ -875,34 +972,145 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 }
             }
             
-            let textInsets = UIEdgeInsets(top: 10.0, left: 8.0, bottom: 0.0, right: 44.0)
+            var mediaUpdated = false
+            if let thumbnailMediaReference, let previousMediaReference = self.previousMediaReference {
+                mediaUpdated = !thumbnailMediaReference.media.isEqual(to: previousMediaReference.media)
+            } else if (thumbnailMediaReference != nil) != (self.previousMediaReference != nil) {
+                mediaUpdated = true
+            }
+            self.previousMediaReference = thumbnailMediaReference
+            
+            let imageSize = CGSize(width: 35.0, height: 35.0)
+            var imageTextInset: CGFloat = 0.0
+            if let thumbnailMediaReference, let thumbnailDimensions, let thumbnailPeerId {
+                if mediaUpdated {
+                    var updateImageSignal: Signal<(TransformImageArguments) -> DrawingContext?, NoError>?
+                    if let imageReference = thumbnailMediaReference.concrete(TelegramMediaImage.self) {
+                        updateImageSignal = chatMessagePhotoThumbnail(account: component.context.account, userLocation: .peer(thumbnailPeerId), photoReference: imageReference, blurred: thumbnailHasSpoiler)
+                    } else if let fileReference = thumbnailMediaReference.concrete(TelegramMediaFile.self) {
+                        if fileReference.media.isVideo {
+                            updateImageSignal = chatMessageVideoThumbnail(account: component.context.account, userLocation: .peer(thumbnailPeerId), fileReference: fileReference, blurred: thumbnailHasSpoiler)
+                        } else if let iconImageRepresentation = smallestImageRepresentation(fileReference.media.previewRepresentations) {
+                            updateImageSignal = chatWebpageSnippetFile(account: component.context.account, userLocation: .peer(thumbnailPeerId), mediaReference: fileReference.abstract, representation: iconImageRepresentation)
+                        }
+                    }
+                    if let updateImageSignal {
+                        self.imageNode.setSignal(updateImageSignal)
+                    }
+                }
+                
+                var radius: CGFloat = 2.0
+                var fittedImageSize = thumbnailDimensions.aspectFilled(imageSize)
+                if isRoundThumbnail {
+                    radius = floor(imageSize.width / 2.0)
+                    fittedImageSize.width += 2.0
+                    fittedImageSize.height += 2.0
+                }
+                self.imageNode.asyncLayout()(TransformImageArguments(corners: ImageCorners(radius: radius), imageSize: fittedImageSize, boundingSize: imageSize, intrinsicInsets: UIEdgeInsets()))()
+                self.imageNode.isHidden = false
+                imageTextInset = 9.0 + imageSize.width
+            } else {
+                if mediaUpdated {
+                    self.imageNode.setSignal(.single({ _ in return nil }))
+                }
+                self.imageNode.isHidden = true
+            }
+            let imageFrame = CGRect(origin: CGPoint(x: lineFrame.maxX + 7.0, y: lineFrame.minY + floor((lineFrame.height - imageSize.height) * 0.5)), size: imageSize)
+            transition.setFrame(view: self.imageNode.view, frame: imageFrame)
+            
+            let textInsets = UIEdgeInsets(top: 10.0, left: 8.0 + imageTextInset, bottom: 0.0, right: 44.0)
             
             self.titleNode.components = titleText
             let titleSize = self.titleNode.update(constrainedSize: CGSize(width: availableSize.width - lineFrame.maxX - textInsets.left - textInsets.right, height: 100.0))
             
+            let textRenderInsets = UIEdgeInsets(top: 2.0, left: 2.0, bottom: 2.0, right: 2.0)
+            let textContainerWidth = availableSize.width - lineFrame.maxX - textInsets.left - textInsets.right
             let textSize = self.text.update(
                 transition: .immediate,
-                component: AnyComponent(MultilineTextComponent(
+                component: AnyComponent(MultilineTextWithEntitiesComponent(
+                    context: component.context,
+                    animationCache: component.context.animationCache,
+                    animationRenderer: component.context.animationRenderer,
+                    placeholderColor: environment.theme.chat.inputPanel.primaryTextColor.withAlphaComponent(0.1),
                     text: .plain(textString),
+                    insets: textRenderInsets,
+                    spoilerColor: environment.theme.chat.inputPanel.primaryTextColor,
+                    handleSpoilers: true,
+                    displaysAsynchronously: false
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - lineFrame.maxX - textInsets.left - textInsets.right, height: 100.0)
+                containerSize: CGSize(width: textContainerWidth, height: 100.0)
             )
             let tintTextString = NSMutableAttributedString(attributedString: textString)
             tintTextString.addAttribute(.foregroundColor, value: UIColor.black, range: NSRange(location: 0, length: tintTextString.length))
             let _ = self.tintText.update(
                 transition: .immediate,
-                component: AnyComponent(MultilineTextComponent(
+                component: AnyComponent(MultilineTextWithEntitiesComponent(
+                    context: component.context,
+                    animationCache: component.context.animationCache,
+                    animationRenderer: component.context.animationRenderer,
+                    placeholderColor: UIColor.black.withAlphaComponent(0.1),
                     text: .plain(tintTextString),
+                    insets: textRenderInsets,
+                    spoilerColor: .black,
+                    handleSpoilers: true,
+                    displaysAsynchronously: false
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - lineFrame.maxX - textInsets.left - textInsets.right, height: 100.0)
+                containerSize: CGSize(width: textContainerWidth, height: 100.0)
             )
+            
+            let hintFont = Font.regular(14.0)
+            let fittingHintString: (String, String) -> String = { full, short in
+                let fullWidth = NSAttributedString(string: full, font: hintFont, textColor: .black).boundingRect(with: CGSize(width: 1000.0, height: 100.0), options: .usesLineFragmentOrigin, context: nil).width
+                return ceil(fullWidth) + textRenderInsets.left + textRenderInsets.right <= textContainerWidth ? full : short
+            }
+            let hintString: String?
+            switch component.contents {
+            case .reply:
+                hintString = fittingHintString(environment.strings.Chat_ReplyPanel_HintReplyOptions, environment.strings.Chat_ReplyPanel_HintReplyOptionsShort)
+            case .forward:
+                hintString = fittingHintString(environment.strings.Conversation_ForwardOptions_TapForOptions, environment.strings.Conversation_ForwardOptions_TapForOptionsShort)
+            case .edit, .linkPreview, .suggestPost:
+                hintString = nil
+            }
+            var hintTextSize: CGSize?
+            if let hintString {
+                hintTextSize = self.hintText.update(
+                    transition: .immediate,
+                    component: AnyComponent(MultilineTextWithEntitiesComponent(
+                        context: component.context,
+                        animationCache: component.context.animationCache,
+                        animationRenderer: component.context.animationRenderer,
+                        placeholderColor: environment.theme.chat.inputPanel.primaryTextColor.withAlphaComponent(0.1),
+                        text: .plain(NSAttributedString(string: hintString, font: hintFont, textColor: secondaryTextColor)),
+                        insets: textRenderInsets,
+                        displaysAsynchronously: false
+                    )),
+                    environment: {},
+                    containerSize: CGSize(width: textContainerWidth, height: 100.0)
+                )
+                let _ = self.hintTintText.update(
+                    transition: .immediate,
+                    component: AnyComponent(MultilineTextWithEntitiesComponent(
+                        context: component.context,
+                        animationCache: component.context.animationCache,
+                        animationRenderer: component.context.animationRenderer,
+                        placeholderColor: UIColor.black.withAlphaComponent(0.1),
+                        text: .plain(NSAttributedString(string: hintString, font: hintFont, textColor: .black)),
+                        insets: textRenderInsets,
+                        displaysAsynchronously: false
+                    )),
+                    environment: {},
+                    containerSize: CGSize(width: textContainerWidth, height: 100.0)
+                )
+            }
+            let isOptionsHintVisible = self.isOptionsHintVisible && hintTextSize != nil
             
             let titleTextSpacing: CGFloat = 1.0
             
             let titleFrame = CGRect(origin: CGPoint(x: lineFrame.maxX + textInsets.left, y: textInsets.top), size: titleSize)
-            let textFrame = CGRect(origin: CGPoint(x: lineFrame.maxX + textInsets.left, y: titleFrame.maxY + titleTextSpacing), size: textSize)
+            let textFrame = CGRect(origin: CGPoint(x: lineFrame.maxX + textInsets.left - textRenderInsets.left, y: titleFrame.maxY + titleTextSpacing - textRenderInsets.top), size: textSize)
             
             transition.setFrame(view: self.titleNode.view, frame: titleFrame)
             
@@ -919,6 +1127,30 @@ public final class ChatInputMessageAccessoryPanel: Component {
                 
                 transition.setPosition(view: tintTextView, position: textFrame.origin)
                 tintTextView.bounds = CGRect(origin: CGPoint(), size: textFrame.size)
+                
+                transition.setAlpha(view: textView, alpha: isOptionsHintVisible ? 0.0 : 1.0)
+                transition.setAlpha(view: tintTextView, alpha: isOptionsHintVisible ? 0.0 : 1.0)
+            }
+            
+            if let hintTextSize, let hintTextView = self.hintText.view, let hintTintTextView = self.hintTintText.view {
+                let hintTextFrame = CGRect(origin: textFrame.origin, size: hintTextSize)
+                if hintTextView.superview == nil {
+                    hintTextView.alpha = 0.0
+                    hintTextView.frame = hintTextFrame
+                    self.addSubview(hintTextView)
+                    
+                    hintTintTextView.alpha = 0.0
+                    hintTintTextView.frame = hintTextFrame
+                    self.contentTintView.addSubview(hintTintTextView)
+                }
+                transition.setFrame(view: hintTextView, frame: hintTextFrame)
+                transition.setFrame(view: hintTintTextView, frame: hintTextFrame)
+                
+                transition.setAlpha(view: hintTextView, alpha: isOptionsHintVisible ? 1.0 : 0.0)
+                transition.setAlpha(view: hintTintTextView, alpha: isOptionsHintVisible ? 1.0 : 0.0)
+            } else {
+                self.hintText.view?.alpha = 0.0
+                self.hintTintText.view?.alpha = 0.0
             }
             
             return size

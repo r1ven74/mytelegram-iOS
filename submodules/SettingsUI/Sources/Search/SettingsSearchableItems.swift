@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import Display
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import TelegramUIPreferences
 import TelegramCallsUI
@@ -31,6 +30,7 @@ import QuickReactionSetupController
 import AvatarEditorScreen
 import PeerSelectionScreen
 import DeviceModel
+import DebugSettingsUI
 
 enum SettingsSearchableItemIcon {
     case profile
@@ -98,6 +98,28 @@ public struct SettingsSearchableItem {
     func withUpdatedTitle(_ title: String) -> SettingsSearchableItem {
         return SettingsSearchableItem(id: self.id, title: title, alternate: self.alternate, icon: self.icon, breadcrumbs: self.breadcrumbs, isVisible: self.isVisible,  present: self.present)
     }
+}
+
+private func presentPasscodeSettingsFromSearch(context: AccountContext, focusOnItemTag: PasscodeOptionsEntryTag? = nil, present: @escaping (SettingsSearchableItemPresentation, ViewController?) -> Void) {
+    weak var accessController: ViewController?
+    let _ = passcodeOptionsAccessController(context: context, replaceController: { controller in
+        guard let navigation = accessController?.navigationController as? NavigationController else { return }
+        accessController = controller
+        navigation.replaceTopController(controller, animated: true)
+    }, authorizationCompleted: { result in
+        guard case let .success(session) = result else { return }
+        let controller = passcodeOptionsController(context: context, focusOnItemTag: focusOnItemTag, settingsSession: session)
+        if let navigation = accessController?.navigationController as? NavigationController {
+            navigation.replaceTopController(controller, animated: true)
+        } else {
+            present(.push, controller)
+        }
+    }).start(next: { controller in
+        if let controller {
+            accessController = controller
+            present(.push, controller)
+        }
+    })
 }
 
 private func synonyms(_ string: String?) -> [String] {
@@ -575,20 +597,7 @@ private func premiumSearchableItems(context: AccountContext) -> [SettingsSearcha
             completion: nil
         )
     }
-    
-    items.append(
-        SettingsSearchableItem(
-            id: "premium/doubled-limits",
-            title: strings.Premium_DoubledLimits,
-            alternate: synonyms(strings.SettingsSearch_Synonyms_Premium_DoubledLimits),
-            icon: icon,
-            breadcrumbs: [strings.Settings_Premium],
-            present: { _, _, present in
-                presentDemo(.doubleLimits, present)
-            }
-        )
-    )
-    
+        
     items.append(
         SettingsSearchableItem(
             id: "premium/unlimited-cloud-storage",
@@ -846,7 +855,7 @@ private func premiumSearchableItems(context: AccountContext) -> [SettingsSearcha
                                     let resultController = UndoOverlayController(
                                         presentationData: presentationData,
                                         content: .universal(
-                                            animation: "StarsSend",
+                                            animation: "star_reaction_appear",
                                             scale: 0.066,
                                             colors: [:],
                                             title: nil,
@@ -968,7 +977,7 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
             present: { context, _, present in
                 let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
                 |> deliverOnMainQueue).start(next: { peer in
-                    guard let peer = peer?._asPeer() else {
+                    guard let peer = peer else {
                         return
                     }
                     let controller = context.sharedContext.makeChatQrCodeScreen(context: context, peer: peer, threadId: nil, temporary: false)
@@ -977,7 +986,7 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
             }
         )
     )
-    
+
     //TODO:fix
     items.append(
         SettingsSearchableItem(
@@ -986,7 +995,7 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
             present: { context, _, present in
                 let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
                 |> deliverOnMainQueue).start(next: { peer in
-                    guard let peer = peer?._asPeer() else {
+                    guard let peer = peer else {
                         return
                     }
                     let controller = context.sharedContext.makeChatQrCodeScreen(context: context, peer: peer, threadId: nil, temporary: false)
@@ -1017,24 +1026,20 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
             present: { context, _, present in
                 let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
                 |> deliverOnMainQueue).start(next: { peer in
-                    guard let peer = peer?._asPeer() else {
+                    guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfile,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfile, push: { controller in
+                            present(.push, controller)
+                        })
+                    }
                 })
             }
         )
     )
-    
+
     items.append(
         SettingsSearchableItem(
             id: "my-profile/edit",
@@ -1043,24 +1048,21 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
             present: { context, _, present in
                 let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
                 |> deliverOnMainQueue).start(next: { peer in
-                    guard let peer = peer?._asPeer() else {
+                    guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfile,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
-                    
-                    Queue.mainQueue().justDispatch {
-                        if let controller = controller as? PeerInfoScreen {
-                            controller.activateEdit()
-                        }
+                    // Not on the main actor. No source: the search's screen isn't known here. Edit mode starts after the
+                    // push, a turn later as before, in the same continuation.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfile, push: { controller in
+                            present(.push, controller)
+
+                            Queue.mainQueue().justDispatch {
+                                if let controller = controller as? PeerInfoScreen {
+                                    controller.activateEdit()
+                                }
+                            }
+                        })
                     }
                 })
             }
@@ -1077,19 +1079,15 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
             present: { context, _, present in
                 let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
                 |> deliverOnMainQueue).start(next: { peer in
-                    guard let peer = peer?._asPeer() else {
+                    guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfileGifts,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfileGifts, push: { controller in
+                            present(.push, controller)
+                        })
+                    }
                 })
             }
         )
@@ -1542,16 +1540,16 @@ private func notificationSearchableItems(context: AccountContext, settings: Glob
         
     let defaultStorySettings = PeerStoryNotificationSettings.default
     let exceptions = { () -> (NotificationExceptionMode, NotificationExceptionMode, NotificationExceptionMode, NotificationExceptionMode) in
-        var users:[PeerId : NotificationExceptionWrapper] = [:]
-        var groups: [PeerId : NotificationExceptionWrapper] = [:]
-        var channels: [PeerId : NotificationExceptionWrapper] = [:]
-        var stories: [PeerId : NotificationExceptionWrapper] = [:]
+        var users:[EnginePeer.Id: NotificationExceptionWrapper] = [:]
+        var groups: [EnginePeer.Id: NotificationExceptionWrapper] = [:]
+        var channels: [EnginePeer.Id: NotificationExceptionWrapper] = [:]
+        var stories: [EnginePeer.Id: NotificationExceptionWrapper] = [:]
         
         if let list = exceptionsList {
             for (key, value) in list.settings {
                 if let peer = list.peers[key], !peer.debugDisplayTitle.isEmpty, peer.id != context.account.peerId {
                     if value.storySettings != defaultStorySettings {
-                        stories[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                        stories[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                     }
                     
                     switch value.muteState {
@@ -1562,24 +1560,24 @@ private func notificationSearchableItems(context: AccountContext, settings: Glob
                                 default:
                                     switch key.namespace {
                                         case Namespaces.Peer.CloudUser:
-                                            users[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                                            users[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                                         default:
-                                            if let peer = peer as? TelegramChannel, case .broadcast = peer.info {
+                                            if case let .channel(peer) = peer, case .broadcast = peer.info {
                                                 channels[key] = NotificationExceptionWrapper(settings: value, peer: .channel(peer))
                                             } else {
-                                                groups[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                                                groups[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                                             }
                                     }
                             }
                         default:
                             switch key.namespace {
                                 case Namespaces.Peer.CloudUser:
-                                    users[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                                    users[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                                 default:
-                                    if let peer = peer as? TelegramChannel, case .broadcast = peer.info {
+                                    if case let .channel(peer) = peer, case .broadcast = peer.info {
                                         channels[key] = NotificationExceptionWrapper(settings: value, peer: .channel(peer))
                                     } else {
-                                        groups[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                                        groups[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                                     }
                             }
                     }
@@ -2073,11 +2071,11 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
         }
         let callsSignal: Signal<(VoiceCallSettings, VoipConfiguration)?, NoError>
         if case .voiceCalls = kind {
-            callsSignal = combineLatest(context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.voiceCallSettings]), context.account.postbox.preferencesView(keys: [PreferencesKeys.voipConfiguration]))
+            callsSignal = combineLatest(context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.voiceCallSettings]), context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.voipConfiguration)))
             |> take(1)
             |> map { sharedData, view -> (VoiceCallSettings, VoipConfiguration)? in
                 let voiceCallSettings: VoiceCallSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.voiceCallSettings]?.get(VoiceCallSettings.self) ?? .defaultSettings
-                let voipConfiguration = view.values[PreferencesKeys.voipConfiguration]?.get(VoipConfiguration.self) ?? .defaultValue
+                let voipConfiguration = view?.get(VoipConfiguration.self) ?? .defaultValue
                 return (voiceCallSettings, voipConfiguration)
             }
         } else {
@@ -2817,16 +2815,7 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
             icon: icon,
             breadcrumbs: [strings.Settings_PrivacySettings],
             present: { context, _, present in
-                let _ = passcodeOptionsAccessController(context: context, pushController: { c in
-                    present(.push, c)
-                }, completion: { animated in
-                    let controller = passcodeOptionsController(context: context)
-                    present(.push, controller)
-                }).start(next: { controller in
-                    if let controller {
-                        present(.push, controller)
-                    }
-                })
+                presentPasscodeSettingsFromSearch(context: context, present: present)
             }
         )
     )
@@ -2837,16 +2826,7 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
             breadcrumbs: [strings.Settings_PrivacySettings, passcodeTitle],
             isVisible: false,
             present: { context, _, present in
-                let _ = passcodeOptionsAccessController(context: context, pushController: { c in
-                    present(.push, c)
-                }, completion: { animated in
-                    let controller = passcodeOptionsController(context: context, focusOnItemTag: .togglePasscode)
-                    present(.push, controller)
-                }).start(next: { controller in
-                    if let controller {
-                        present(.push, controller)
-                    }
-                })
+                presentPasscodeSettingsFromSearch(context: context, focusOnItemTag: .togglePasscode, present: present)
             }
         )
     )
@@ -2857,16 +2837,7 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
             breadcrumbs: [strings.Settings_PrivacySettings, passcodeTitle],
             isVisible: false,
             present: { context, _, present in
-                let _ = passcodeOptionsAccessController(context: context, pushController: { c in
-                    present(.push, c)
-                }, completion: { animated in
-                    let controller = passcodeOptionsController(context: context, focusOnItemTag: .changePasscode)
-                    present(.push, controller)
-                }).start(next: { controller in
-                    if let controller {
-                        present(.push, controller)
-                    }
-                })
+                presentPasscodeSettingsFromSearch(context: context, focusOnItemTag: .changePasscode, present: present)
             }
         )
     )
@@ -2877,16 +2848,7 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
             breadcrumbs: [strings.Settings_PrivacySettings, passcodeTitle],
             isVisible: false,
             present: { context, _, present in
-                let _ = passcodeOptionsAccessController(context: context, pushController: { c in
-                    present(.push, c)
-                }, completion: { animated in
-                    let controller = passcodeOptionsController(context: context, focusOnItemTag: .autolock)
-                    present(.push, controller)
-                }).start(next: { controller in
-                    if let controller {
-                        present(.push, controller)
-                    }
-                })
+                presentPasscodeSettingsFromSearch(context: context, focusOnItemTag: .autolock, present: present)
             }
         )
     )
@@ -2897,16 +2859,7 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
             breadcrumbs: [strings.Settings_PrivacySettings, passcodeTitle],
             isVisible: false,
             present: { context, _, present in
-                let _ = passcodeOptionsAccessController(context: context, pushController: { c in
-                    present(.push, c)
-                }, completion: { animated in
-                    let controller = passcodeOptionsController(context: context, focusOnItemTag: .touchId)
-                    present(.push, controller)
-                }).start(next: { controller in
-                    if let controller {
-                        present(.push, controller)
-                    }
-                })
+                presentPasscodeSettingsFromSearch(context: context, focusOnItemTag: .touchId, present: present)
             }
         )
     )
@@ -3023,19 +2976,7 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
             icon: icon,
             breadcrumbs: [strings.Settings_PrivacySettings],
             present: { context, navigationController, present in
-                let settingsPromise: Promise<TwoStepAuthData?>
-                if let rootController = context.sharedContext.mainWindow?.viewController as? TelegramRootControllerInterface, let current = rootController.getTwoStepAuthData() {
-                    settingsPromise = current
-                } else {
-                    settingsPromise = Promise()
-                    settingsPromise.set(
-                        context.engine.auth.twoStepAuthData()
-                        |> map(Optional.init)
-                        |> `catch` { _ -> Signal<TwoStepAuthData?, NoError> in
-                            return .single(nil)
-                        }
-                    )
-                }
+                let settingsPromise = context.twoStepAuthData
                 
                 let _ = (settingsPromise.get()
                 |> take(1)
@@ -3131,6 +3072,18 @@ private func privacySearchableItems(context: AccountContext, privacySettings: Ac
             breadcrumbs: [strings.Settings_PrivacySettings],
             present: { context, _, present in
                 presentDataPrivacySettings(context, present, nil)
+            }
+        )
+    )
+    items.append(
+        SettingsSearchableItem(
+            id: "privacy/open-links",
+            title: strings.ChatSettings_OpenLinksIn,
+            alternate: synonyms(strings.SettingsSearch_Synonyms_ChatSettings_OpenLinksIn),
+            icon: icon,
+            breadcrumbs: [strings.Settings_PrivacySettings],
+            present: { context, _, present in
+                present(.push, webBrowserSettingsController(context: context))
             }
         )
     )
@@ -3257,7 +3210,7 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
                 }
             }
             
-            present(.push, DataUsageScreen(context: context, stats: stats, mediaAutoDownloadSettings: mediaAutoDownloadSettings, makeAutodownloadSettingsController: { isCellular in
+            present(.push, DataUsageScreen(context: context, stats: stats, mediaAutoDownloadSettings: mediaAutoDownloadSettings, showsCellularAutoDownloadSettings: currentDeviceHasCellularCapability(), makeAutodownloadSettingsController: { isCellular in
                 return autodownloadMediaConnectionTypeController(context: context, connectionType: isCellular ? .cellular : .wifi)
             }, focusOnItemTag: itemTag))
         })
@@ -3377,6 +3330,7 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
             alternate: synonyms(strings.SettingsSearch_Synonyms_Data_AutoDownloadUsingCellular),
             icon: icon,
             breadcrumbs: [strings.Settings_ChatSettings, strings.ChatSettings_AutoDownloadTitle.capitalized],
+            isVisible: currentDeviceHasCellularCapability(),
             present: { context, _, present in
                 presentAutodownloadMediaSettings(context, present, .cellular, nil)
             }
@@ -3620,14 +3574,17 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
                 presentSaveIncomingMediaSettings(context, present, .channels, .deleteExceptions)
             }
         ),
+        // "Use Less Data for Calls" is gone (no call engine read it); its link (tg://settings/data/less-data-calls)
+        // still opens Data and Storage, and search no longer lists it.
         SettingsSearchableItem(
             id: "data/less-data-calls",
             title: strings.CallSettings_UseLessData,
             alternate: synonyms(strings.SettingsSearch_Synonyms_Data_CallsUseLessData),
             icon: icon,
             breadcrumbs: [strings.Settings_ChatSettings, strings.Settings_CallSettings],
+            isVisible: false,
             present: { context, _, present in
-                presentDataSettings(context, present, .useLessVoiceData)
+                presentDataSettings(context, present, nil)
             }
         ),
         SettingsSearchableItem(
@@ -3669,16 +3626,6 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
             isVisible: false,
             present: { context, _, present in
                 presentDataSettings(context, present, .sensitiveContent)
-            }
-        ),
-        SettingsSearchableItem(
-            id: "data/open-links",
-            title: strings.ChatSettings_OpenLinksIn,
-            alternate: synonyms(strings.SettingsSearch_Synonyms_ChatSettings_OpenLinksIn),
-            icon: icon,
-            breadcrumbs: [strings.Settings_ChatSettings],
-            present: { context, _, present in
-                present(.push, webBrowserSettingsController(context: context))
             }
         ),
         SettingsSearchableItem(
@@ -4119,6 +4066,19 @@ private func appearanceSearchableItems(context: AccountContext) -> [SettingsSear
             )
         )
     }
+    // Without bubbles Appearance hides Chat Themes and Chat Background, so search leaves out their screens too.
+    if !context.sharedContext.currentPresentationData.with({ $0 }).chatBubbleCorners.bubbleMode {
+        let hiddenIds: Set<AnyHashable> = [
+            "appearance/wallpapers",
+            "appearance/wallpapers/edit",
+            "appearance/wallpapers/set",
+            "appearance/wallpapers/choose-photo",
+            "appearance/themes",
+            "appearance/themes/edit",
+            "appearance/themes/create"
+        ]
+        items = items.filter { !hiddenIds.contains($0.id) }
+    }
     return items
 }
 
@@ -4317,11 +4277,11 @@ func settingsSearchableItems(
         return accountsAndPeers.1.count + 1 < maximumNumberOfAccounts
     }
     
-    let notificationSettings = context.account.postbox.preferencesView(keys: [PreferencesKeys.globalNotifications])
+    let notificationSettings = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.globalNotifications))
     |> take(1)
     |> map { view -> GlobalNotificationSettingsSet in
         let viewSettings: GlobalNotificationSettingsSet
-        if let settings = view.values[PreferencesKeys.globalNotifications]?.get(GlobalNotificationSettings.self) {
+        if let settings = view?.get(GlobalNotificationSettings.self) {
             viewSettings = settings.effective
         } else {
             viewSettings = GlobalNotificationSettingsSet.defaultSettings
@@ -4423,6 +4383,16 @@ func settingsSearchableItems(
         let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
         
         var allItems: [SettingsSearchableItem] = []
+
+        allItems.append(SettingsSearchableItem(
+            id: "debug/crash_reports",
+            title: "Crash Logs",
+            icon: .support,
+            breadcrumbs: ["Debug Settings"],
+            present: { context, _, present in
+                present(.push, crashReportsController(sharedContext: context.sharedContext, context: context))
+            }
+        ))
         
         let profileItems = profileSearchableItems(context: context, canAddAccount: canAddAccount)
         allItems.append(contentsOf: profileItems)
@@ -4515,20 +4485,20 @@ func settingsSearchableItems(
     }
 }
 
-private func stringTokens(_ string: String) -> [ValueBoxKey] {
+private func stringTokens(_ string: String) -> [EngineDataBuffer] {
     let nsString = string.folding(options: .diacriticInsensitive, locale: .current).lowercased() as NSString
     
     let flag = UInt(kCFStringTokenizerUnitWord)
     let tokenizer = CFStringTokenizerCreate(kCFAllocatorDefault, nsString, CFRangeMake(0, nsString.length), flag, CFLocaleCopyCurrent())
     var tokenType = CFStringTokenizerAdvanceToNextToken(tokenizer)
-    var tokens: [ValueBoxKey] = []
+    var tokens: [EngineDataBuffer] = []
     
-    var addedTokens = Set<ValueBoxKey>()
+    var addedTokens = Set<EngineDataBuffer>()
     while tokenType != [] {
         let currentTokenRange = CFStringTokenizerGetCurrentTokenRange(tokenizer)
         
         if currentTokenRange.location >= 0 && currentTokenRange.length != 0 {
-            let token = ValueBoxKey(length: currentTokenRange.length * 2)
+            let token = EngineDataBuffer(length: currentTokenRange.length * 2)
             nsString.getCharacters(token.memory.assumingMemoryBound(to: unichar.self), range: NSMakeRange(currentTokenRange.location, currentTokenRange.length))
             if !addedTokens.contains(token) {
                 tokens.append(token)
@@ -4541,7 +4511,7 @@ private func stringTokens(_ string: String) -> [ValueBoxKey] {
     return tokens
 }
 
-private func matchStringTokens(_ tokens: [ValueBoxKey], with other: [ValueBoxKey]) -> Bool {
+private func matchStringTokens(_ tokens: [EngineDataBuffer], with other: [EngineDataBuffer]) -> Bool {
     if other.isEmpty {
         return false
     } else if other.count == 1 {

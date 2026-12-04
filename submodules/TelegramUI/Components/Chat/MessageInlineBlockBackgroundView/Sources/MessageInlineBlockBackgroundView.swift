@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import Display
 import HierarchyTrackingLayer
-import Postbox
 import TelegramCore
 import AnimationCache
 import MultiAnimationRenderer
@@ -506,6 +505,8 @@ public final class MessageInlineBlockBackgroundView: UIView {
                         thirdColor: params.thirdColor,
                         backgroundColor: params.backgroundColor,
                         pattern: params.pattern,
+                        patternTopRightPosition: params.patternTopRightPosition,
+                        patternAlpha: params.patternAlpha,
                         animation: .None
                     )
                 }
@@ -640,7 +641,7 @@ public final class MessageInlineBlockBackgroundView: UIView {
         let previousParams = self.params
         self.params = params
 
-        if previousParams?.primaryColor != params.primaryColor || previousParams?.secondaryColor != params.secondaryColor {
+        if previousParams?.primaryColor != params.primaryColor || previousParams?.secondaryColor != params.secondaryColor || previousParams?.backgroundColor != params.backgroundColor {
             for patternContentLayer in self.patternContentLayers {
                 patternContentLayer.layerTintColor = primaryColor.cgColor
             }
@@ -874,6 +875,35 @@ public final class MessageInlineBlockBackgroundView: UIView {
             }
         }
         
+        if self.clipCornerRadius != nil || self.appliesClipCornerRadius {
+            self.applyClipCornerRadius()
+        }
         self.updateAnimations()
+    }
+    
+    /// A corner radius larger than the one the block is drawn with, which the view then clips to: without bubbles the
+    /// blocks on the page round more than ones in a bubble. Nil leaves the layer as the drawing sets it.
+    public var clipCornerRadius: CGFloat? {
+        didSet {
+            if self.clipCornerRadius != oldValue {
+                self.applyClipCornerRadius()
+            }
+        }
+    }
+    /// Whether the layer's corners are this view's clip rather than the drawing's, so that only a clip that was applied
+    /// is ever undone.
+    private var appliesClipCornerRadius = false
+    
+    private func applyClipCornerRadius() {
+        if let clipCornerRadius = self.clipCornerRadius {
+            self.appliesClipCornerRadius = true
+            self.layer.cornerRadius = clipCornerRadius
+            self.layer.masksToBounds = true
+        } else if self.appliesClipCornerRadius {
+            self.appliesClipCornerRadius = false
+            let hasPattern = self.params?.pattern.flatMap({ $0.fileId != 0 }) ?? false
+            self.layer.cornerRadius = hasPattern ? radius : 0.0
+            self.layer.masksToBounds = hasPattern
+        }
     }
 }

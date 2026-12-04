@@ -4,7 +4,6 @@ import Photos
 import Display
 import AsyncDisplayKit
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import TelegramPresentationData
 import TelegramUIPreferences
@@ -24,11 +23,10 @@ import Markdown
 import PeerListItemComponent
 import AvatarNode
 import ListItemSliderSelectorComponent
-import DateSelectionUI
 import PlainButtonComponent
 import TelegramStringFormatting
 import TextFormat
-import TimeSelectionActionSheet
+import ChatTimerScreen
 
 private let checkIcon: UIImage = {
     return generateImage(CGSize(width: 12.0, height: 10.0), rotatedContext: { size, context in
@@ -308,10 +306,6 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
             
             let navigationAlphaDistance: CGFloat = 16.0
             let navigationAlpha: CGFloat = max(0.0, min(1.0, (self.scrollView.contentOffset.y - navigationRevealOffsetY) / navigationAlphaDistance))
-            if let controller = self.environment?.controller(), let navigationBar = controller.navigationBar {
-                transition.setAlpha(layer: navigationBar.backgroundNode.layer, alpha: navigationAlpha)
-                transition.setAlpha(layer: navigationBar.stripeNode.layer, alpha: navigationAlpha)
-            }
             
             var scrolledUp = false
             if navigationAlpha < 0.5 {
@@ -506,14 +500,19 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                     return
                 }
                 
-                let controller = DateSelectionActionSheetController(
+                let controller = ChatTimerScreen(
                     context: component.context,
-                    title: nil,
-                    currentValue: Int32(clippedDate.timeIntervalSince1970),
-                    minimumDate: nil,
-                    maximumDate: nil,
-                    emptyTitle: nil,
-                    applyValue: { [weak self] value in
+                    configuration: ChatTimerScreen.Configuration(
+                        style: .default,
+                        title: { strings in return isStartTime ? strings.BusinessMessageSetup_ScheduleStartTime : strings.BusinessMessageSetup_ScheduleEndTime },
+                        picker: .date,
+                        currentValue: Int32(clippedDate.timeIntervalSince1970),
+                        pickerValueMapping: .roundDateToDaysUTC,
+                        primaryActionTitle: { strings, _, _ in
+                            strings.Wallpaper_Set
+                        }
+                    ),
+                    completion: { [weak self] value in
                         guard let self else {
                             return
                         }
@@ -545,33 +544,44 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                 let hour = components.hour ?? 0
                 let minute = components.minute ?? 0
                 
-                let controller = TimeSelectionActionSheet(context: component.context, currentValue: Int32(hour * 60 * 60 + minute * 60), applyValue: { [weak self] value in
-                    guard let self else {
-                        return
-                    }
-                    guard let value else {
-                        return
-                    }
-                    
-                    let updatedHour = value / (60 * 60)
-                    let updatedMinute = (value % (60 * 60)) / 60
-                    
-                    let calendar = Calendar.current
-                    var updatedComponents = calendar.dateComponents([.year, .month, .day], from: currentValue)
-                    updatedComponents.hour = Int(updatedHour)
-                    updatedComponents.minute = Int(updatedMinute)
-                    
-                    guard let updatedClippedDate = calendar.date(from: updatedComponents) else {
-                        return
-                    }
-                    
-                    if isStartTime {
-                        self.customScheduleStart = updatedClippedDate
-                    } else {
-                        self.customScheduleEnd = updatedClippedDate
-                    }
-                    self.state?.updated(transition: .immediate)
-                })
+                let controller = ChatTimerScreen(
+                    context: component.context,
+                    configuration: ChatTimerScreen.Configuration(
+                        style: .default,
+                        picker: .timeOfDay,
+                        currentValue: Int32(hour * 60 * 60 + minute * 60),
+                        pickerValueMapping: .secondsFromMidnightGMT,
+                        primaryActionTitle: { strings, _, _ in
+                            strings.Wallpaper_Set
+                        }
+                    ),
+                    completion: { [weak self] value in
+                        guard let self else {
+                            return
+                        }
+                        guard let value else {
+                            return
+                        }
+
+                        let updatedHour = value / (60 * 60)
+                        let updatedMinute = (value % (60 * 60)) / 60
+
+                        let calendar = Calendar.current
+                        var updatedComponents = calendar.dateComponents([.year, .month, .day], from: currentValue)
+                        updatedComponents.hour = Int(updatedHour)
+                        updatedComponents.minute = Int(updatedMinute)
+
+                        guard let updatedClippedDate = calendar.date(from: updatedComponents) else {
+                            return
+                        }
+
+                        if isStartTime {
+                            self.customScheduleStart = updatedClippedDate
+                        } else {
+                            self.customScheduleEnd = updatedClippedDate
+                        }
+                        self.state?.updated(transition: .immediate)
+                    })
                 self.environment?.controller()?.present(controller, in: .window(.root))
             }
         }
@@ -694,10 +704,12 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                 environment: {},
                 containerSize: CGSize(width: availableSize.width, height: 100.0)
             )
-            let navigationTitleFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - navigationTitleSize.width) / 2.0), y: environment.statusBarHeight + floor((environment.navigationHeight - environment.statusBarHeight - navigationTitleSize.height) / 2.0)), size: navigationTitleSize)
+            let navigationTitleFrame = CGRect(origin: CGPoint(x: floor(environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right - navigationTitleSize.width) / 2.0), y: environment.statusBarHeight + floor((environment.navigationHeight - environment.statusBarHeight - navigationTitleSize.height) / 2.0)), size: navigationTitleSize)
             if let navigationTitleView = self.navigationTitle.view {
                 if navigationTitleView.superview == nil {
                     if let controller = self.environment?.controller(), let navigationBar = controller.navigationBar {
+                        // VoiceOver: the bar reads this title where its own is (NavigationBarNode), as the heading.
+                        navigationTitleView.accessibilityTraits = [.staticText, .header]
                         navigationBar.view.addSubview(navigationTitleView)
                     }
                 }
@@ -705,7 +717,11 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
             }
             
             let bottomContentInset: CGFloat = 24.0
+            // iPhone Duo: one side's safe inset is the side strip; the right margin is its own and centered
+            // content is centered in the band between the insets. With equal insets these are the old values.
             let sideInset: CGFloat = 16.0 + environment.safeInsets.left
+            let rightSideInset: CGFloat = 16.0 + environment.safeInsets.right
+            let bandCenterX: CGFloat = environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right) / 2.0
             let sectionSpacing: CGFloat = 32.0
             
             var contentHeight: CGFloat = 0.0
@@ -721,7 +737,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                 environment: {},
                 containerSize: CGSize(width: 100.0, height: 100.0)
             )
-            let iconFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - iconSize.width) * 0.5), y: contentHeight + 8.0), size: iconSize)
+            let iconFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - iconSize.width * 0.5), y: contentHeight + 8.0), size: iconSize)
             if let iconView = self.icon.view as? LottieComponent.View {
                 if iconView.superview == nil {
                     self.scrollView.addSubview(iconView)
@@ -765,9 +781,9 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                     }
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 1000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 1000.0)
             )
-            let subtitleFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - subtitleSize.width) * 0.5), y: contentHeight), size: subtitleSize)
+            let subtitleFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - subtitleSize.width * 0.5), y: contentHeight), size: subtitleSize)
             if let subtitleView = self.subtitle.view {
                 if subtitleView.superview == nil {
                     self.scrollView.addSubview(subtitleView)
@@ -812,7 +828,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                     items: generalSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let generalSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: generalSectionSize)
             if let generalSectionView = self.generalSection.view {
@@ -888,7 +904,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                     items: messagesSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let messagesSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + otherSectionsHeight), size: messagesSectionSize)
             if let messagesSectionView = self.messagesSection.view {
@@ -971,7 +987,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                         items: scheduleSectionItems
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
                 )
                 let scheduleSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + otherSectionsHeight), size: scheduleSectionSize)
                 if let scheduleSectionView = self.scheduleSection.view {
@@ -1099,7 +1115,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                         items: customScheduleSectionItems
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
                 )
                 let customScheduleSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + otherSectionsHeight + customScheduleSectionsHeight), size: customScheduleSectionSize)
                 if let customScheduleSectionView = self.customScheduleSection.view {
@@ -1170,7 +1186,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                         ]
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
                 )
                 let sendWhenOfflineSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + otherSectionsHeight), size: sendWhenOfflineSectionSize)
                 if let sendWhenOfflineSectionView = self.sendWhenOfflineSection.view {
@@ -1265,7 +1281,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                     ]
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let accessSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + otherSectionsHeight), size: accessSectionSize)
             if let accessSectionView = self.accessSection.view {
@@ -1426,7 +1442,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                     items: excludedSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let excludedSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + otherSectionsHeight), size: excludedSectionSize)
             if let excludedSectionView = self.excludedSection.view {
@@ -1499,7 +1515,7 @@ final class AutomaticBusinessMessageSetupScreenComponent: Component {
                         ]
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
                 )
                 let periodSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + otherSectionsHeight), size: periodSectionSize)
                 if let periodSectionView = self.periodSection.view {
@@ -1635,6 +1651,16 @@ public final class AutomaticBusinessMessageSetupScreen: ViewControllerComponentC
         self.dismiss()
     }
     
+    override public func preferredContentSizeForLayout(_ layout: ContainerViewLayout) -> CGSize? {
+        guard layout.metrics.widthClass == .regular else {
+            return nil
+        }
+        return CGSize(
+            width: min(480.0, layout.size.width - 20.0),
+            height: min(layout.size.width, layout.size.height) - 88.0
+        )
+    }
+
     override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
         super.containerLayoutUpdated(layout, transition: transition)
     }

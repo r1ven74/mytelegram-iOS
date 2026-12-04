@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import Display
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import TelegramPresentationData
 import TelegramUIPreferences
@@ -16,6 +15,7 @@ import TelegramNotices
 import NotificationSoundSelectionUI
 import TelegramStringFormatting
 import NotificationPeerExceptionController
+import AlertComponent
 
 private struct CounterTagSettings: OptionSet {
     var rawValue: Int32
@@ -24,7 +24,7 @@ private struct CounterTagSettings: OptionSet {
         self.rawValue = rawValue
     }
     
-    init(summaryTags: PeerSummaryCounterTags) {
+    init(summaryTags: EnginePeerSummaryCounterTags) {
         var result = CounterTagSettings()
         if summaryTags.contains(.contact) {
             result.insert(.regularChatsAndGroups)
@@ -35,8 +35,8 @@ private struct CounterTagSettings: OptionSet {
         self = result
     }
     
-    func toSumaryTags() -> PeerSummaryCounterTags {
-        var result = PeerSummaryCounterTags()
+    func toSumaryTags() -> EnginePeerSummaryCounterTags {
+        var result = EnginePeerSummaryCounterTags()
         if self.contains(.regularChatsAndGroups) {
             result.insert(.contact)
             result.insert(.nonContact)
@@ -536,30 +536,28 @@ private func notificationsAndSoundsEntries(authorizationStatus: AccessType, warn
         entries.append(.accountsInfo(presentationData.theme, inAppSettings.displayNotificationsFromAllAccounts ? presentationData.strings.NotificationSettings_ShowNotificationsAllAccountsInfoOn : presentationData.strings.NotificationSettings_ShowNotificationsAllAccountsInfoOff))
     }
     
-    if #available(iOSApplicationExtension 10.0, iOS 10.0, *) {
-        let title: String
-        let text: String
-        if case .unreachable = authorizationStatus {
-            title = presentationData.strings.Notifications_PermissionsUnreachableTitle
-            text = presentationData.strings.Notifications_PermissionsUnreachableText
-        } else {
-            title = presentationData.strings.Notifications_PermissionsTitle
-            text = presentationData.strings.Notifications_PermissionsText
-        }
-    
-        switch (authorizationStatus, warningSuppressed) {
-            case (.denied, _):
-                entries.append(.permissionInfo(presentationData.theme, title, text, true))
-                entries.append(.permissionEnable(presentationData.theme, presentationData.strings.Notifications_PermissionsAllowInSettings))
-            case (.unreachable, false):
-                entries.append(.permissionInfo(presentationData.theme, title, text, false))
-                entries.append(.permissionEnable(presentationData.theme, presentationData.strings.Notifications_PermissionsOpenSettings))
-            case (.notDetermined, _):
-                entries.append(.permissionInfo(presentationData.theme, title, text, true))
-                entries.append(.permissionEnable(presentationData.theme, presentationData.strings.Notifications_PermissionsAllow))
-            default:
-                break
-        }
+    let title: String
+    let text: String
+    if case .unreachable = authorizationStatus {
+        title = presentationData.strings.Notifications_PermissionsUnreachableTitle
+        text = presentationData.strings.Notifications_PermissionsUnreachableText
+    } else {
+        title = presentationData.strings.Notifications_PermissionsTitle
+        text = presentationData.strings.Notifications_PermissionsText
+    }
+
+    switch (authorizationStatus, warningSuppressed) {
+        case (.denied, _):
+            entries.append(.permissionInfo(presentationData.theme, title, text, true))
+            entries.append(.permissionEnable(presentationData.theme, presentationData.strings.Notifications_PermissionsAllowInSettings))
+        case (.unreachable, false):
+            entries.append(.permissionInfo(presentationData.theme, title, text, false))
+            entries.append(.permissionEnable(presentationData.theme, presentationData.strings.Notifications_PermissionsOpenSettings))
+        case (.notDetermined, _):
+            entries.append(.permissionInfo(presentationData.theme, title, text, true))
+            entries.append(.permissionEnable(presentationData.theme, presentationData.strings.Notifications_PermissionsAllow))
+        default:
+            break
     }
     
     entries.append(.categoriesHeader(presentationData.theme, presentationData.strings.Notifications_MessageNotifications.uppercased()))
@@ -742,26 +740,24 @@ public func notificationsAndSoundsController(context: AccountContext, exceptions
         }).start()
     }, resetNotifications: {
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-        let actionSheet = ActionSheetController(presentationData: presentationData)
-        actionSheet.setItemGroups([ActionSheetItemGroup(items: [
-            ActionSheetTextItem(title: presentationData.strings.Notifications_ResetAllNotificationsText),
-            ActionSheetButtonItem(title: presentationData.strings.Notifications_Reset, color: .destructive, action: { [weak actionSheet] in
-                actionSheet?.dismissAnimated()
-                
-                let modifyPeers = context.engine.peers.resetAllPeerNotificationSettings()
-                let updateGlobal = updateGlobalNotificationSettingsInteractively(postbox: context.account.postbox, { _ in
-                    return GlobalNotificationSettingsSet.defaultSettings
-                })
-                let reset = resetPeerNotificationSettings(network: context.account.network)
-                let signal = combineLatest(modifyPeers, updateGlobal, reset)
-                let _ = signal.start()
-            })
-        ]), ActionSheetItemGroup(items: [
-            ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                actionSheet?.dismissAnimated()
-            })
-        ])])
-        presentControllerImpl?(actionSheet, nil)
+        let controller = AlertScreen(
+            context: context,
+            configuration: AlertScreen.Configuration(actionAlignment: .vertical),
+            text: presentationData.strings.Notifications_ResetAllNotificationsText,
+            actions: [
+                .init(title: presentationData.strings.Notifications_Reset, type: .defaultDestructive, action: {
+                    let modifyPeers = context.engine.peers.resetAllPeerNotificationSettings()
+                    let updateGlobal = updateGlobalNotificationSettingsInteractively(postbox: context.account.postbox, { _ in
+                        return GlobalNotificationSettingsSet.defaultSettings
+                    })
+                    let reset = resetPeerNotificationSettings(network: context.account.network)
+                    let signal = combineLatest(modifyPeers, updateGlobal, reset)
+                    let _ = signal.start()
+                }),
+                .init(title: presentationData.strings.Common_Cancel)
+            ]
+        )
+        presentControllerImpl?(controller, nil)
     }, openAppSettings: {
         context.sharedContext.applicationBindings.openSettings()
     }, updateJoinedNotifications: { value in
@@ -779,22 +775,22 @@ public func notificationsAndSoundsController(context: AccountContext, exceptions
     })
     
     let sharedData = context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.inAppNotificationSettings])
-    let preferences = context.account.postbox.preferencesView(keys: [PreferencesKeys.globalNotifications])
+    let preferences = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.globalNotifications))
     
     let exceptionsSignal = Signal<NotificationExceptionsList?, NoError>.single(exceptionsList) |> then(context.engine.peers.notificationExceptionsList() |> map(Optional.init))
     
     let defaultStorySettings = PeerStoryNotificationSettings.default
     
     notificationExceptions.set(exceptionsSignal |> map { list -> (NotificationExceptionMode, NotificationExceptionMode, NotificationExceptionMode, NotificationExceptionMode) in
-        var users:[PeerId : NotificationExceptionWrapper] = [:]
-        var groups: [PeerId : NotificationExceptionWrapper] = [:]
-        var channels: [PeerId : NotificationExceptionWrapper] = [:]
-        var stories: [PeerId : NotificationExceptionWrapper] = [:]
+        var users:[EnginePeer.Id : NotificationExceptionWrapper] = [:]
+        var groups: [EnginePeer.Id : NotificationExceptionWrapper] = [:]
+        var channels: [EnginePeer.Id : NotificationExceptionWrapper] = [:]
+        var stories: [EnginePeer.Id : NotificationExceptionWrapper] = [:]
         if let list = list {
             for (key, value) in list.settings {
                 if let peer = list.peers[key], !peer.debugDisplayTitle.isEmpty, peer.id != context.account.peerId {
                     if value.storySettings != defaultStorySettings {
-                        stories[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                        stories[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                     }
                     
                     switch value.muteState {
@@ -805,24 +801,24 @@ public func notificationsAndSoundsController(context: AccountContext, exceptions
                         default:
                             switch key.namespace {
                             case Namespaces.Peer.CloudUser:
-                                users[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                                users[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                             default:
-                                if let peer = peer as? TelegramChannel, case .broadcast = peer.info {
+                                if case let .channel(peer) = peer, case .broadcast = peer.info {
                                     channels[key] = NotificationExceptionWrapper(settings: value, peer: .channel(peer))
                                 } else {
-                                    groups[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                                    groups[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                                 }
                             }
                         }
                     default:
                         switch key.namespace {
                         case Namespaces.Peer.CloudUser:
-                            users[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                            users[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                         default:
-                            if let peer = peer as? TelegramChannel, case .broadcast = peer.info {
+                            if case let .channel(peer) = peer, case .broadcast = peer.info {
                                 channels[key] = NotificationExceptionWrapper(settings: value, peer: .channel(peer))
                             } else {
-                                groups[key] = NotificationExceptionWrapper(settings: value, peer: EnginePeer(peer))
+                                groups[key] = NotificationExceptionWrapper(settings: value, peer: peer)
                             }
                         }
                     }
@@ -858,7 +854,7 @@ public func notificationsAndSoundsController(context: AccountContext, exceptions
         |> map { presentationData, sharedData, view, exceptions, authorizationStatus, warningSuppressed, hasMoreThanOneAccount -> (ItemListControllerState, (ItemListNodeState, Any)) in
             
             let viewSettings: GlobalNotificationSettingsSet
-            if let settings = view.values[PreferencesKeys.globalNotifications]?.get(GlobalNotificationSettings.self) {
+            if let settings = view?.get(GlobalNotificationSettings.self) {
                 viewSettings = settings.effective
             } else {
                 viewSettings = GlobalNotificationSettingsSet.defaultSettings

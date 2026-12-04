@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import Display
 import AsyncDisplayKit
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import TelegramPresentationData
@@ -63,7 +62,7 @@ extension SettingsSearchableItemIcon {
             case .stars:
                 return PresentationResourcesSettings.stars
             case .ton:
-                return PresentationResourcesSettings.ton
+                return PresentationResourcesSettings.gramEarnings
             case .stories:
                 return PresentationResourcesSettings.stories
             case .myProfile:

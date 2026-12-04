@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import Display
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import TelegramPresentationData
 import ItemListUI
@@ -10,10 +9,13 @@ import PresentationDataUtils
 import TelegramStringFormatting
 import OverlayStatusController
 import AccountContext
+import AlertComponent
 import AlertUI
 import PresentationDataUtils
 import ItemListAvatarAndNameInfoItem
 import OldChannelsController
+import ChatTimerScreen
+import ContextUI
 
 private let rankMaxLength: Int32 = 16
 
@@ -55,6 +57,7 @@ private enum ChannelBannedMemberSection: Int32 {
 
 private enum ChannelBannedMemberEntryTag: ItemListItemTag {
     case rank
+    case timeout
 
     func isEqual(to other: ItemListItemTag) -> Bool {
         if let other = other as? ChannelBannedMemberEntryTag, self == other {
@@ -362,7 +365,7 @@ private enum ChannelBannedMemberEntry: ItemListNodeEntry {
             case let .timeout(_, text, value):
                 return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: text, label: value, sectionId: self.section, style: .blocks, action: {
                     arguments.openTimeout()
-                })
+                }, tag: ChannelBannedMemberEntryTag.timeout)
             case let .exceptionInfo(_, text):
                 return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
             case let .delete(_, text):
@@ -382,7 +385,7 @@ private enum ChannelBannedMemberEntry: ItemListNodeEntry {
                 return ItemListSingleLineInputItem(presentationData: presentationData, systemStyle: .glass, title: NSAttributedString(string: "", textColor: .black), text: text, placeholder: placeholder, type: .regular(capitalization: false, autocorrection: true), spacing: 0.0, clearType: enabled ? .always : .none, enabled: enabled, tag: ChannelBannedMemberEntryTag.rank, sectionId: self.section, textUpdated: { updatedText in
                     arguments.updateRank(text, updatedText)
                 }, shouldUpdateText: { text in
-                    if text.containsEmoji {
+                    if text.containsGraphicEmoji {
                         arguments.animateError()
                         return false
                     }
@@ -408,6 +411,18 @@ private struct ChannelBannedMemberControllerState: Equatable {
     var focusedOnRank: Bool
 }
 
+private final class ChannelBannedMemberContextReferenceContentSource: ContextReferenceContentSource {
+    private let sourceView: UIView
+
+    init(sourceView: UIView) {
+        self.sourceView = sourceView
+    }
+
+    func transitionInfo() -> ContextControllerReferenceViewInfo? {
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds, insets: UIEdgeInsets(top: -4.0, left: 0.0, bottom: -4.0, right: 0.0))
+    }
+}
+
 func completeRights(_ flags: TelegramChatBannedRightsFlags) -> TelegramChatBannedRightsFlags {
     var result = flags
     result.remove(.banReadMessages)
@@ -425,7 +440,7 @@ func completeRights(_ flags: TelegramChatBannedRightsFlags) -> TelegramChatBanne
     return result
 }
 
-private func channelBannedMemberControllerEntries(presentationData: PresentationData, state: ChannelBannedMemberControllerState, accountPeerId: PeerId, channelPeer: EnginePeer?, memberPeer: EnginePeer?, memberPresence: EnginePeer.Presence?, initialParticipant: ChannelParticipant?, initialBannedBy: EnginePeer?, editMember: Bool) -> [ChannelBannedMemberEntry] {
+private func channelBannedMemberControllerEntries(presentationData: PresentationData, state: ChannelBannedMemberControllerState, accountPeerId: EnginePeer.Id, channelPeer: EnginePeer?, memberPeer: EnginePeer?, memberPresence: EnginePeer.Presence?, initialParticipant: ChannelParticipant?, initialBannedBy: EnginePeer?, editMember: Bool) -> [ChannelBannedMemberEntry] {
     var entries: [ChannelBannedMemberEntry] = []
     
     if case let .channel(channel) = channelPeer, let defaultBannedRights = channel.defaultBannedRights, let member = memberPeer {
@@ -586,7 +601,7 @@ private func channelBannedMemberControllerEntries(presentationData: Presentation
     return entries
 }
 
-public func channelBannedMemberController(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, peerId: PeerId, memberId: PeerId, editMember: Bool = false, initialParticipant: ChannelParticipant?, updated: @escaping (TelegramChatBannedRights?) -> Void, upgradedToSupergroup: @escaping (PeerId, @escaping () -> Void) -> Void) -> ViewController {
+public func channelBannedMemberController(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, peerId: EnginePeer.Id, memberId: EnginePeer.Id, editMember: Bool = false, initialParticipant: ChannelParticipant?, updated: @escaping (TelegramChatBannedRights?) -> Void, upgradedToSupergroup: @escaping (EnginePeer.Id, @escaping () -> Void) -> Void) -> ViewController {
     let initialState = ChannelBannedMemberControllerState(referenceTimestamp: Int32(Date().timeIntervalSince1970), updatedFlags: nil, updatedTimeout: nil, updating: false, updatedRank: nil, focusedOnRank: false)
     let statePromise = ValuePromise(initialState, ignoreRepeated: true)
     let stateValue = Atomic(value: initialState)
@@ -604,25 +619,28 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
     
     var dismissImpl: (() -> Void)?
     var presentControllerImpl: ((ViewController, Any?) -> Void)?
+    var presentInGlobalOverlayImpl: ((ViewController) -> Void)?
     var pushControllerImpl: ((ViewController) -> Void)?
+    var getControllerImpl: (() -> ViewController?)?
     var dismissInputImpl: (() -> Void)?
     var errorImpl: (() -> Void)?
     var scrollToRankImpl: (() -> Void)?
+    var findTimeoutReferenceNode: (() -> ItemListDisclosureItemNode?)?
     
-    let peerView = Promise<PeerView>()
-    peerView.set(context.account.viewTracker.peerView(peerId))
+    let peerSignal = Promise<EnginePeer?>()
+    peerSignal.set(context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)))
     
     let arguments = ChannelBannedMemberControllerArguments(context: context, toggleRight: { rights, value in
-        let _ = (peerView.get()
+        let _ = (peerSignal.get()
         |> take(1)
-        |> deliverOnMainQueue).start(next: { view in
+        |> deliverOnMainQueue).start(next: { peer in
             var defaultBannedRightsFlagsValue: TelegramChatBannedRightsFlags?
-            guard let peer = view.peers[peerId] else {
+            guard let peer else {
                 return
             }
-            if let channel = peer as? TelegramChannel, let initialRightFlags = channel.defaultBannedRights?.flags {
+            if case let .channel(channel) = peer, let initialRightFlags = channel.defaultBannedRights?.flags {
                 defaultBannedRightsFlagsValue = initialRightFlags
-            } else if let group = peer as? TelegramGroup, let initialRightFlags = group.defaultBannedRights?.flags {
+            } else if case let .legacyGroup(group) = peer, let initialRightFlags = group.defaultBannedRights?.flags {
                 defaultBannedRightsFlagsValue = initialRightFlags
             }
             guard let defaultBannedRightsFlags = defaultBannedRightsFlagsValue else {
@@ -648,7 +666,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                         }
                     } else {
                         effectiveRightsFlags.insert(rights)
-                        for (right, _) in allGroupPermissionList(peer: EnginePeer(peer), expandMedia: false) {
+                        for (right, _) in allGroupPermissionList(peer: peer, expandMedia: false) {
                             if groupPermissionDependencies(right).contains(rights) {
                                 effectiveRightsFlags.insert(right)
                             }
@@ -656,7 +674,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                         
                         for item in banSendMediaSubList() {
                             effectiveRightsFlags.insert(item.0)
-                            for (right, _) in allGroupPermissionList(peer: EnginePeer(peer), expandMedia: false) {
+                            for (right, _) in allGroupPermissionList(peer: peer, expandMedia: false) {
                                 if groupPermissionDependencies(right).contains(item.0) {
                                     effectiveRightsFlags.insert(right)
                                 }
@@ -669,7 +687,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                         effectiveRightsFlags = effectiveRightsFlags.subtracting(groupPermissionDependencies(rights))
                     } else {
                         effectiveRightsFlags.insert(rights)
-                        for (right, _) in allGroupPermissionList(peer: EnginePeer(peer), expandMedia: false) {
+                        for (right, _) in allGroupPermissionList(peer: peer, expandMedia: false) {
                             if groupPermissionDependencies(right).contains(rights) {
                                 effectiveRightsFlags.insert(right)
                             }
@@ -681,10 +699,10 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
             }
         })
     }, toggleRightWhileDisabled: { right in
-        let _ = (peerView.get()
+        let _ = (peerSignal.get()
         |> take(1)
-        |> deliverOnMainQueue).start(next: { view in
-            guard let channel = view.peers[view.peerId] as? TelegramChannel else {
+        |> deliverOnMainQueue).start(next: { peer in
+            guard case let .channel(channel) = peer else {
                 return
             }
             guard let defaultBannedRights = channel.defaultBannedRights else {
@@ -715,12 +733,20 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
         }
     }, openTimeout: {
         let presentationData = updatedPresentationData?.initial ?? context.sharedContext.currentPresentationData.with { $0 }
-        let actionSheet = ActionSheetController(presentationData: presentationData)
         let intervals: [Int32] = [
             1 * 60 * 60 * 24,
             7 * 60 * 60 * 24,
             30 * 60 * 60 * 24
         ]
+        let currentTimeout: Int32 = stateValue.with { state in
+            if let updatedTimeout = state.updatedTimeout {
+                return updatedTimeout
+            } else if let initialParticipant = initialParticipant, case let .member(_, _, _, maybeBanInfo, _, _) = initialParticipant, let banInfo = maybeBanInfo {
+                return banInfo.rights.untilDate
+            } else {
+                return Int32.max
+            }
+        }
         let applyValue: (Int32?) -> Void = { value in
             updateState { state in
                 var state = state
@@ -728,62 +754,107 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                 return state
             }
         }
-        var items: [ActionSheetItem] = []
+        var items: [ContextMenuItem] = []
         for interval in intervals {
-            items.append(ActionSheetButtonItem(title: timeIntervalString(strings: presentationData.strings, value: interval), color: .accent, action: { [weak actionSheet] in
-                actionSheet?.dismissAnimated()
-                applyValue(initialState.referenceTimestamp + interval)
-            }))
+            let timeoutValue = initialState.referenceTimestamp + interval
+            items.append(.action(ContextMenuActionItem(text: timeIntervalString(strings: presentationData.strings, value: interval), icon: { theme in
+                if currentTimeout == timeoutValue {
+                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Check"), color: theme.contextMenu.primaryColor)
+                } else {
+                    return UIImage()
+                }
+            }, action: { _, f in
+                f(.default)
+                applyValue(timeoutValue)
+            })))
         }
-        items.append(ActionSheetButtonItem(title: presentationData.strings.MessageTimer_Forever, color: .accent, action: { [weak actionSheet] in
-            actionSheet?.dismissAnimated()
+        items.append(.action(ContextMenuActionItem(text: presentationData.strings.MessageTimer_Forever, icon: { theme in
+            if currentTimeout == 0 || currentTimeout == Int32.max {
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Check"), color: theme.contextMenu.primaryColor)
+            } else {
+                return UIImage()
+            }
+        }, action: { _, f in
+            f(.default)
             applyValue(Int32.max)
-        }))
-        items.append(ActionSheetButtonItem(title: presentationData.strings.MessageTimer_Custom, color: .accent, action: { [weak actionSheet] in
-            actionSheet?.dismissAnimated()
-            presentControllerImpl?(PeerBanTimeoutController(context: context, updatedPresentationData: updatedPresentationData, currentValue: Int32(Date().timeIntervalSince1970), applyValue: { value in
-                applyValue(value)
-            }), nil)
-        }))
-        actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
-            ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                actionSheet?.dismissAnimated()
-            })
-        ])])
-        presentControllerImpl?(actionSheet, nil)
+        })))
+        items.append(.action(ContextMenuActionItem(text: presentationData.strings.MessageTimer_Custom, icon: { _ in
+            return nil
+        }, action: { _, f in
+            f(.default)
+            let controller = ChatTimerScreen(
+                context: context,
+                updatedPresentationData: updatedPresentationData,
+                configuration: ChatTimerScreen.Configuration(
+                    style: .default,
+                    picker: .date,
+                    currentValue: Int32(Date().timeIntervalSince1970),
+                    minimumDate: Date(),
+                    maximumDate: Date(timeIntervalSince1970: Double(Int32.max - 1)),
+                    pickerValueMapping: .roundDateToDaysUTC,
+                    primaryActionTitle: { strings, _, _ in
+                        strings.Wallpaper_Set
+                    }
+                ),
+                completion: { value in
+                    guard let value else {
+                        return
+                    }
+                    applyValue(value)
+                }
+            )
+            presentControllerImpl?(controller, nil)
+        })))
+        guard let sourceNode = findTimeoutReferenceNode?() else {
+            return
+        }
+        let contextController = makeContextController(
+            presentationData: presentationData,
+            source: .reference(ChannelBannedMemberContextReferenceContentSource(sourceView: sourceNode.labelNode.view)),
+            items: .single(ContextController.Items(content: .list(items))),
+            gesture: nil
+        )
+        sourceNode.updateHasContextMenu(hasContextMenu: true)
+        contextController.dismissed = { [weak sourceNode] in
+            sourceNode?.updateHasContextMenu(hasContextMenu: false)
+        }
+        presentInGlobalOverlayImpl?(contextController)
     }, delete: {
         let presentationData = updatedPresentationData?.initial ?? context.sharedContext.currentPresentationData.with { $0 }
-        let actionSheet = ActionSheetController(presentationData: presentationData)
-        var items: [ActionSheetItem] = []
-        items.append(ActionSheetButtonItem(title: presentationData.strings.GroupPermission_Delete, color: .destructive, font: .default, enabled: true, action: { [weak actionSheet] in
-            actionSheet?.dismissAnimated()
-            updateState { state in
-                var state = state
-                state.updating = true
-                return state
-            }
-            updateRightsDisposable.set((context.peerChannelMemberCategoriesContextsManager.updateMemberBannedRights(engine: context.engine, peerId: peerId, memberId: memberId, bannedRights: nil)
-                |> deliverOnMainQueue).start(error: { _ in
+        let alertScreen = AlertScreen(
+            context: context,
+            title: presentationData.strings.GroupPermission_DeleteAlert_Title,
+            text: presentationData.strings.GroupPermission_DeleteAlert_Text,
+            actions: [
+                AlertScreen.Action(title: presentationData.strings.Common_Cancel),
+                AlertScreen.Action(title: presentationData.strings.Common_Delete, type: .defaultDestructive, action: {
+                    updateState { state in
+                        var state = state
+                        state.updating = true
+                        return state
+                    }
+                    updateRightsDisposable.set((context.peerChannelMemberCategoriesContextsManager.updateMemberBannedRights(engine: context.engine, peerId: peerId, memberId: memberId, bannedRights: nil)
+                        |> deliverOnMainQueue).start(error: { _ in
                     
-                }, completed: {
-                    updated(nil)
-                    dismissImpl?()
-                }))
-        }))
-        actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
-            ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                actionSheet?.dismissAnimated()
-            })
-        ])])
-        presentControllerImpl?(actionSheet, nil)
+                        }, completed: {
+                            updated(nil)
+                            dismissImpl?()
+                        }))
+                })
+            ]
+        )
+        presentControllerImpl?(alertScreen, nil)
     }, openPeer: {
         let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: memberId))
         |> deliverOnMainQueue).start(next: { peer in
             guard let peer else {
                 return
             }
-            if let controller = context.sharedContext.makePeerInfoController(context: context, updatedPresentationData: updatedPresentationData, peer: peer._asPeer(), mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
-                pushControllerImpl?(controller)
+            // Not on the main actor.
+            Task { @MainActor in
+                context.sharedContext.pushPeerInfoController(context: context, updatedPresentationData: updatedPresentationData, peer: peer, source: getControllerImpl?(), push: { controller in
+                    pushControllerImpl?(controller)
+                })
             }
         })
     }, updateRank: { previousRank, updatedRank in
@@ -839,16 +910,16 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
         var footerButtonTitle: String = presentationData.strings.GroupPermission_SaveChanges
 
         let rightButtonActionImpl = {
-            let _ = (peerView.get()
+            let _ = (peerSignal.get()
             |> take(1)
-            |> deliverOnMainQueue).start(next: { view in
+            |> deliverOnMainQueue).start(next: { peer in
                 var defaultBannedRightsFlagsValue: TelegramChatBannedRightsFlags?
-                guard let peer = view.peers[peerId] else {
+                guard let peer else {
                     return
                 }
-                if let channel = peer as? TelegramChannel, let initialRightFlags = channel.defaultBannedRights?.flags {
+                if case let .channel(channel) = peer, let initialRightFlags = channel.defaultBannedRights?.flags {
                     defaultBannedRightsFlagsValue = initialRightFlags
-                } else if let group = peer as? TelegramGroup, let initialRightFlags = group.defaultBannedRights?.flags {
+                } else if case let .legacyGroup(group) = peer, let initialRightFlags = group.defaultBannedRights?.flags {
                     defaultBannedRightsFlagsValue = initialRightFlags
                 }
                 guard let defaultBannedRightsFlags = defaultBannedRightsFlagsValue else {
@@ -860,7 +931,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                     updateRank = current.updatedRank?.trimmingCharacters(in: .whitespacesAndNewlines)
                     return current
                 }
-                if let updateRank = updateRank, updateRank.count > rankMaxLength || updateRank.containsEmoji {
+                if let updateRank = updateRank, updateRank.count > rankMaxLength || updateRank.containsGraphicEmoji {
                     errorImpl?()
                     return
                 }
@@ -933,7 +1004,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                     previousRights = banInfo?.rights
                 }
                 
-                let updateRankSignal: (PeerId) -> Signal<Void, NoError>
+                let updateRankSignal: (EnginePeer.Id) -> Signal<Void, NoError>
                 if let updateRank {
                     updateRankSignal = { peerId in
                         return context.peerChannelMemberCategoriesContextsManager.updateMemberRank(engine: context.engine, peerId: peerId, memberId: memberId, rank: updateRank)
@@ -965,7 +1036,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                             if peerId.namespace == Namespaces.Peer.CloudGroup {
                                 let signal = context.engine.peers.convertGroupToSupergroup(peerId: peerId)
                                 |> map(Optional.init)
-                                |> `catch` { error -> Signal<PeerId?, NoError> in
+                                |> `catch` { error -> Signal<EnginePeer.Id?, NoError> in
                                     switch error {
                                     case .tooManyChannels:
                                         Queue.mainQueue().async {
@@ -976,7 +1047,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                                     }
                                     return .single(nil)
                                 }
-                                |> mapToSignal { upgradedPeerId -> Signal<PeerId?, NoError> in
+                                |> mapToSignal { upgradedPeerId -> Signal<EnginePeer.Id?, NoError> in
                                     guard let upgradedPeerId = upgradedPeerId else {
                                         return .single(nil)
                                     }
@@ -984,9 +1055,9 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
                                     let rankSignal = updateRankSignal(upgradedPeerId)
                                     
                                     return context.peerChannelMemberCategoriesContextsManager.updateMemberBannedRights(engine: context.engine, peerId: upgradedPeerId, memberId: memberId, bannedRights: cleanResolvedRights)
-                                    |> mapToSignal { _ -> Signal<PeerId?, NoError> in
+                                    |> mapToSignal { _ -> Signal<EnginePeer.Id?, NoError> in
                                         return rankSignal
-                                        |> mapToSignal { _ -> Signal<PeerId?, NoError> in
+                                        |> mapToSignal { _ -> Signal<EnginePeer.Id?, NoError> in
                                             return .complete()
                                         }
                                     }
@@ -1056,7 +1127,7 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
         let rightNavigationButton: ItemListNavigationButton?
         let footerItem: ItemListControllerFooterItem?
         if state.focusedOnRank {
-            rightNavigationButton = ItemListNavigationButton(content: .text(presentationData.strings.Common_Done), style: .bold, enabled: true, action: {
+            rightNavigationButton = ItemListNavigationButton(content: .icon(.done), style: .bold, enabled: true, action: {
                 rightButtonActionImpl()
             })
             footerItem = nil
@@ -1085,8 +1156,17 @@ public func channelBannedMemberController(context: AccountContext, updatedPresen
     presentControllerImpl = { [weak controller] value, presentationArguments in
         controller?.present(value, in: .window(.root), with: presentationArguments)
     }
+    presentInGlobalOverlayImpl = { [weak controller] value in
+        controller?.presentInGlobalOverlay(value, with: nil)
+    }
     pushControllerImpl = { [weak controller] c in
         controller?.push(c)
+    }
+    getControllerImpl = { [weak controller] in
+        return controller
+    }
+    findTimeoutReferenceNode = { [weak controller] in
+        return controller?.itemNode(forTag: ChannelBannedMemberEntryTag.timeout) as? ItemListDisclosureItemNode
     }
     
     let hapticFeedback = HapticFeedback()

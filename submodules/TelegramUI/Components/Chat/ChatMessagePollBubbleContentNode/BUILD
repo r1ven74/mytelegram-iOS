@@ -14,7 +14,6 @@ swift_library(
         "//submodules/Crc32",
         "//submodules/Display",
         "//submodules/TelegramCore",
-        "//submodules/Postbox",
         "//submodules/TextFormat",
         "//submodules/UrlEscaping",
         "//submodules/SSignalKit/SwiftSignalKit",
@@ -36,6 +35,8 @@ swift_library(
         "//submodules/TelegramUI/Components/ChatControllerInteraction",
         "//submodules/RadialStatusNode",
         "//submodules/TelegramUI/Components/ComposePollScreen",
+        "//submodules/UndoUI",
+        "//submodules/TelegramStringFormatting",
     ],
     visibility = [
         "//visibility:public",

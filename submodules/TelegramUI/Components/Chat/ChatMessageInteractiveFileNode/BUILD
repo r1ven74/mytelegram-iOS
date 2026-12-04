@@ -11,7 +11,6 @@ swift_library(
     ],
     deps = [
         "//submodules/AsyncDisplayKit",
-        "//submodules/Postbox",
         "//submodules/SSignalKit/SwiftSignalKit",
         "//submodules/Display",
         "//submodules/TelegramCore",
@@ -33,6 +32,9 @@ swift_library(
         "//submodules/ShimmerEffect",
         "//submodules/Media/ConvertOpusToAAC",
         "//submodules/Media/LocalAudioTranscription",
+        "//submodules/TelegramUI/Components/Chat/ChatMessageLocalTranscription",
+        "//submodules/TelegramUI/Components/Chat/ChatInputDictation",
+        "//submodules/TelegramUI/Components/Chat/ChatInputDictationEngine",
         "//submodules/TextSelectionNode",
         "//submodules/TelegramUI/Components/AudioTranscriptionPendingIndicatorComponent",
         "//submodules/UndoUI",
@@ -45,6 +47,7 @@ swift_library(
         "//submodules/AnimatedCountLabelNode",
         "//submodules/AudioWaveform",
         "//submodules/DeviceProximity",
+        "//submodules/TelegramUI/Components/StaticGlassBackground",
     ],
     visibility = [
         "//visibility:public",

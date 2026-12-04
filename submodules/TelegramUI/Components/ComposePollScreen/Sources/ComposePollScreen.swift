@@ -3,7 +3,6 @@ import UIKit
 import Display
 import AccountContext
 import TelegramCore
-import Postbox
 import SwiftSignalKit
 import TelegramPresentationData
 import PresentationDataUtils
@@ -35,6 +34,9 @@ import ContextUI
 import StickerPeekUI
 import EdgeEffect
 import LocationUI
+import CountrySelectionUI
+import ShareWithPeersScreen
+import ChatTextLinkEditUI
 
 public final class ComposedPoll {
     public struct Text {
@@ -54,6 +56,8 @@ public final class ComposedPoll {
     public let revotingDisabled: Bool
     public let shuffleAnswers: Bool
     public let hideResultsUntilClose: Bool
+    public let restrictToSubscribers: Bool
+    public let limitToCountries: [String]
 
     public let text: Text
     public let description: Text
@@ -72,6 +76,8 @@ public final class ComposedPoll {
         revotingDisabled: Bool,
         shuffleAnswers: Bool,
         hideResultsUntilClose: Bool,
+        restrictToSubscribers: Bool,
+        limitToCountries: [String],
         text: Text,
         description: Text,
         media: AnyMediaReference?,
@@ -88,6 +94,8 @@ public final class ComposedPoll {
         self.revotingDisabled = revotingDisabled
         self.shuffleAnswers = shuffleAnswers
         self.hideResultsUntilClose = hideResultsUntilClose
+        self.restrictToSubscribers = restrictToSubscribers
+        self.limitToCountries = limitToCountries
         self.text = text
         self.description = description
         self.media = media
@@ -139,11 +147,18 @@ final class ComposePollScreenComponent: Component {
             self.media = media
         }
         
+        deinit {
+            self.uploadDisposable?.dispose()
+        }
+        
         var requiresUpload: Bool {
             if let image = self.media.media as? TelegramMediaImage, let largest = largestImageRepresentation(image.representations), !(largest.resource is CloudPhotoSizeMediaResource) {
                 return true
             }
             if let file = self.media.media as? TelegramMediaFile, !(file.resource is CloudDocumentMediaResource) {
+                return true
+            }
+            if let webpage = self.media.media as? TelegramMediaWebpage, webpage.id?.namespace == Namespaces.Media.LocalFile {
                 return true
             }
             return false
@@ -229,11 +244,17 @@ final class ComposePollScreenComponent: Component {
         private var canAddOptions: Bool = false
         private var canRevote: Bool = false
         private var shuffleOptions: Bool = false
-        private var isQuiz: Bool = false
+        private(set) var isQuiz: Bool = false
         private var selectedQuizOptionIds = Set<Int>()
         private var limitDuration: Bool = false
         private var timeLimit: TimeLimit = .duration(24 * 60 * 60)
         private var hideResults: Bool = false
+        private var restrictToSubscribers: Bool = false
+        private var limitByCountry: Bool = false
+        private var limitToCountries: [String] = []
+        
+        private var currentLocale: Locale?
+        private var didSetupCountries = false
         
         private var currentInputMode: ListComposePollOptionComponent.InputMode = .keyboard
         
@@ -258,6 +279,8 @@ final class ComposePollScreenComponent: Component {
         private var cachedShuffleIcon: UIImage?
         private var cachedQuizIcon: UIImage?
         private var cachedDurationIcon: UIImage?
+        private var cachedSubscribersIcon: UIImage?
+        private var cachedCountryIcon: UIImage?
         private var cachedEmptyIcon: UIImage?
         
         private var reorderRecognizer: ReorderGestureRecognizer?
@@ -460,6 +483,7 @@ final class ComposePollScreenComponent: Component {
             case questionNeeded
             case optionsNeeded
             case quizCorrectOptionNeeded
+            case countriesNeeded
         }
         
         var hasAnyData: Bool {
@@ -490,14 +514,7 @@ final class ComposePollScreenComponent: Component {
             if self.pollTextInputState.text.length == 0 {
                 return .questionNeeded
             }
-            
-            let mappedKind: TelegramMediaPollKind
-            if self.isQuiz {
-                mappedKind = .quiz(multipleAnswers: self.effectiveIsMultiAnswer)
-            } else {
-                mappedKind = .poll(multipleAnswers: self.effectiveIsMultiAnswer)
-            }
-            
+                        
             var mappedOptions: [TelegramMediaPollOption] = []
             var selectedQuizOptions: [Data] = []
             for pollOption in self.pollOptions {
@@ -532,8 +549,19 @@ final class ComposePollScreenComponent: Component {
                 ))
             }
             
-            if self.isQuiz && mappedOptions.count < 2 {
+            let mappedKind: TelegramMediaPollKind
+            if self.isQuiz {
+                mappedKind = .quiz(multipleAnswers: self.effectiveIsMultiAnswer)
+            } else {
+                mappedKind = .poll(multipleAnswers: self.effectiveIsMultiAnswer && mappedOptions.count > 1)
+            }
+            
+            if mappedOptions.count < 1 {
                 return .optionsNeeded
+            }
+            
+            if self.limitByCountry && self.limitToCountries.isEmpty {
+                return .countriesNeeded
             }
             
             var mappedCorrectAnswers: [Data]?
@@ -608,6 +636,8 @@ final class ComposePollScreenComponent: Component {
                 revotingDisabled: !self.canRevote,
                 shuffleAnswers: self.shuffleOptions,
                 hideResultsUntilClose: self.hideResults,
+                restrictToSubscribers: self.restrictToSubscribers,
+                limitToCountries: self.limitByCountry ? self.limitToCountries : [],
                 text: ComposedPoll.Text(string: self.pollTextInputState.text.string, entities: textEntities),
                 description: ComposedPoll.Text(string: self.pollDescriptionInputState.text.string, entities: descriptionEntities),
                 media: self.pollDescriptionMedia?.media,
@@ -624,7 +654,8 @@ final class ComposePollScreenComponent: Component {
                             media: mappedSolution.2?.media
                         )
                     },
-                    hasUnseenVotes: false
+                    hasUnseenVotes: false,
+                    canViewStats: false
                 ),
                 deadlineTimeout: deadlineTimeout,
                 deadlineDate: deadlineDate,
@@ -733,7 +764,6 @@ final class ComposePollScreenComponent: Component {
                     mode: .standard(.default),
                     chatLocation: .peer(id: component.context.account.peerId),
                     subject: nil,
-                    peerNearbyData: nil,
                     greetingData: nil,
                     pendingUnpinnedAllMessages: false,
                     activeGroupCallInfo: nil,
@@ -744,8 +774,6 @@ final class ComposePollScreenComponent: Component {
                     accountPeerColor: nil,
                     businessIntro: nil
                 )
-                
-                //self.inputMediaNodeBackground.backgroundColor = presentationData.theme.rootController.navigationBar.opaqueBackgroundColor.cgColor
                 
                 let heightAndOverflow = inputMediaNode.updateLayout(width: availableSize.width, leftInset: 0.0, rightInset: 0.0, bottomInset: bottomInset, standardInputHeight: deviceMetrics.standardInputHeight(inLandscape: false), inputHeight: inputHeight < 100.0 ? inputHeight - bottomContainerInset : inputHeight, maximumHeight: availableSize.height, inputPanelHeight: 0.0, transition: .immediate, interfaceState: presentationInterfaceState, layoutMetrics: metrics, deviceMetrics: deviceMetrics, isVisible: true, isExpanded: false)
                 let inputNodeHeight = heightAndOverflow.0
@@ -785,7 +813,7 @@ final class ComposePollScreenComponent: Component {
                     targetFrame.origin.y = availableSize.height
                     transition.setFrame(view: inputMediaNode.view, frame: targetFrame, completion: { [weak inputMediaNode] _ in
                         if let inputMediaNode {
-                            Queue.mainQueue().after(0.3) {
+                            Queue.mainQueue().after(0.3) { [inputMediaNode] in
                                 inputMediaNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.35, removeOnCompletion: false, completion: { [weak inputMediaNode] _ in
                                     inputMediaNode?.view.removeFromSuperview()
                                 })
@@ -888,6 +916,11 @@ final class ComposePollScreenComponent: Component {
             
             self.deactivateInput()
             
+            if !replace, case .pollOption = subject, let webpage = self.attachedMedia(for: subject)?.media.media as? TelegramMediaWebpage, let link = webpage.content.url {
+                self.openAttachedLinkMedia(subject: subject, link: link)
+                return
+            }
+
             guard replace || !self.openAttachMediaContextMenu(subject: subject) else {
                 return
             }
@@ -897,7 +930,7 @@ final class ComposePollScreenComponent: Component {
             case .description, .quizAnswer:
                 availableButtons = [.gallery, .file, .location]
             default:
-                availableButtons = [.gallery, .sticker, .location]
+                availableButtons = [.gallery, .sticker, .location, .link]
             }
             
             let pollAttachmentSubject: PollAttachmentSubject
@@ -926,8 +959,8 @@ final class ComposePollScreenComponent: Component {
                         parentController.present(c, in: .window(.root))
                     }
                 },
-                completion: { [weak self] media in
-                guard let self else {
+                completion: { [weak self] mediaReferences in
+                guard let self, let media = mediaReferences.first else {
                     return
                 }
                 let attachedMedia = AttachedMedia(media: media)
@@ -937,11 +970,46 @@ final class ComposePollScreenComponent: Component {
             })
         }
         
+        private func openAttachedLinkMedia(subject: MediaAttachSubject, link: String) {
+            guard let component = self.component else {
+                return
+            }
+
+            let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
+            let controller = chatTextLinkEditController(
+                context: component.context,
+                updatedPresentationData: (presentationData, .never()),
+                text: presentationData.strings.CreatePoll_Link_Description,
+                link: link,
+                preview: true,
+                apply: { [weak self] link, webpage in
+                    guard let self, let link else {
+                        return
+                    }
+
+                    if link.isEmpty {
+                        self.setAttachedMedia(nil, for: subject)
+                        self.state?.updated(transition: .easeInOut(duration: 0.2))
+                        return
+                    }
+
+                    let attachedMedia = AttachedMedia(media: .standalone(media: webpage ?? makePollAttachmentLinkWebpage(link: link)))
+                    self.setAttachedMedia(attachedMedia, for: subject)
+                    self.uploadAttachedMediaIfNeeded(attachedMedia)
+                    self.state?.updated(transition: .easeInOut(duration: 0.2))
+                }
+            )
+            (self.environment?.controller() as? ComposePollScreen)?.parentController()?.present(controller, in: .window(.root))
+        }
+
         private func uploadAttachedMediaIfNeeded(_ media: AttachedMedia) {
             guard let component = self.component, media.requiresUpload, media.uploadDisposable == nil else {
                 return
             }
-            media.progress = 0.0
+            if media.media.media is TelegramMediaWebpage {
+            } else {
+                media.progress = 0.0
+            }
             
             if let image = media.media.media as? TelegramMediaImage, let largest = largestImageRepresentation(image.representations) {
                 media.uploadDisposable = (standaloneUploadedImage(
@@ -964,7 +1032,7 @@ final class ComposePollScreenComponent: Component {
                         switch result {
                         case let .media(resultMedia):
                             if let resultImage = resultMedia.media as? TelegramMediaImage, let resultLargest = largestImageRepresentation(resultImage.representations) {
-                                component.context.account.postbox.mediaBox.moveResourceData(from: largest.resource.id, to: resultLargest.resource.id, synchronous: true)
+                                component.context.engine.resources.moveResourceData(from: EngineMediaResource.Id(largest.resource.id), to: EngineMediaResource.Id(resultLargest.resource.id), synchronous: true)
                             }
                             
                             media.media = resultMedia
@@ -1003,7 +1071,7 @@ final class ComposePollScreenComponent: Component {
                         switch result {
                         case let .media(resultMedia):
                             if let resultFile = resultMedia.media as? TelegramMediaFile {
-                                component.context.account.postbox.mediaBox.moveResourceData(from: file.resource.id, to: resultFile.resource.id, synchronous: true)
+                                component.context.engine.resources.moveResourceData(from: EngineMediaResource.Id(file.resource.id), to: EngineMediaResource.Id(resultFile.resource.id), synchronous: true)
                             }
                             media.media = resultMedia
                             media.progress = nil
@@ -1011,6 +1079,29 @@ final class ComposePollScreenComponent: Component {
                             media.uploadDisposable = nil
                             transition = .easeInOut(duration: 0.2)
                         }
+                    }
+                    if !self.isUpdating {
+                        self.state?.updated(transition: transition)
+                    }
+                })
+            }
+            if let webpage = media.media.media as? TelegramMediaWebpage, case let .Loaded(content) = webpage.content {
+                media.uploadDisposable = (webpagePreview(account: component.context.account, urls: [content.url])
+                |> deliverOnMainQueue).startStrict(next: { [weak self] result in
+                    guard let self else {
+                        return
+                    }
+                    var transition: ComponentTransition = .immediate
+                    switch result {
+                    case let .result(result):
+                        if let result {
+                            media.media = .standalone(media: result.webpage)
+                        }
+//                        media.uploadDisposable?.dispose()
+//                        media.uploadDisposable = nil
+                        transition = .easeInOut(duration: 0.2)
+                    default:
+                        break
                     }
                     if !self.isUpdating {
                         self.state?.updated(transition: transition)
@@ -1095,14 +1186,14 @@ final class ComposePollScreenComponent: Component {
                         self.state?.updated(transition: .easeInOut(duration: 0.2))
                     })))
                     
-                    let message = Message(stableId: 0, stableVersion: 0, id: MessageId(peerId: PeerId(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(0)), namespace: Namespaces.Message.Local, id: 0), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: nil, text: "", attributes: [], media: [media.media.media], peers: SimpleDictionary(), associatedMessages: SimpleDictionary(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
+                    let message = EngineMessage(stableId: 0, stableVersion: 0, id: EngineMessage.Id(peerId: EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(0)), namespace: Namespaces.Message.Local, id: 0), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: nil, text: "", attributes: [], media: [EngineMedia(media.media.media)], peers: [:], associatedMessages: [:], associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
                     
                     let source: ContextContentSource
                     
                     if let _ = media.media.media as? TelegramMediaMap {
                         let controller = LocationViewController(
                             context: component.context,
-                            subject: EngineMessage(message),
+                            subject: message,
                             isPreview: true,
                             params: LocationViewParams(
                                 sendLiveLocation: { _ in },
@@ -1113,7 +1204,7 @@ final class ComposePollScreenComponent: Component {
                         )
                         source = .controller(ComposePollContextControllerContentSource(controller: controller, sourceView: nil, sourceRect: .zero))
                     } else {
-                        let gallery = component.context.sharedContext.makeGalleryController(context: component.context, source: .standaloneMessage(message, nil), streamSingleVideo: true, isPreview: true)
+                        let gallery = component.context.sharedContext.makeGalleryController(context: component.context, source: .standaloneMessage(message._asMessage(), nil), streamSingleVideo: true, isPreview: true)
                         source = .controller(ComposePollContextControllerContentSource(controller: gallery, sourceView: nil, sourceRect: .zero))
                     }
                     
@@ -1217,6 +1308,41 @@ final class ComposePollScreenComponent: Component {
             (self.environment?.controller() as? ComposePollScreen)?.parentController()?.push(controller)
         }
         
+        private func openCountriesSelection() {
+            guard let component = self.component else {
+                return
+            }
+            
+            let maxCount: Int32
+            if let data = component.context.currentAppConfiguration.with({ $0 }).data, let value = data["poll_countries_max"] as? Double {
+                maxCount = Int32(value)
+            } else {
+                maxCount = 12
+            }
+            
+            let stateContext = CountriesMultiselectionScreen.StateContext(
+                context: component.context,
+                subject: .countries,
+                maxCount: maxCount,
+                initialSelectedCountries: self.limitToCountries,
+                showFragment: true
+            )
+            let _ = (stateContext.ready |> filter { $0 } |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak self] _ in
+                let controller = CountriesMultiselectionScreen(
+                    context: component.context,
+                    stateContext: stateContext,
+                    completion: { [weak self] countries in
+                        guard let self else {
+                            return
+                        }
+                        self.limitToCountries = countries
+                        self.state?.updated()
+                    }
+                )
+                (self?.environment?.controller() as? ComposePollScreen)?.parentController()?.push(controller)
+            })
+        }
+        
         func deactivateInput() {
             self.currentInputMode = .keyboard
             if hasFirstResponder(self) {
@@ -1249,6 +1375,8 @@ final class ComposePollScreenComponent: Component {
             }
             
             if self.component == nil {
+                self.currentLocale = localeWithStrings(environment.strings)
+                
                 self.isQuiz = component.isQuiz ?? false
                 if !self.isQuiz {
                     self.isMultiAnswer = true
@@ -1415,6 +1543,8 @@ final class ComposePollScreenComponent: Component {
                 self.cachedShuffleIcon = renderSettingsIcon(name: "Item List/Icons/Shuffle", backgroundColors: [UIColor(rgb: 0xAF52DE)])
                 self.cachedQuizIcon = renderSettingsIcon(name: "Item List/Icons/Checkbox", backgroundColors: [UIColor(rgb: 0x34C759)])
                 self.cachedDurationIcon = renderSettingsIcon(name: "Item List/Icons/Timer", backgroundColors: [UIColor(rgb: 0xFF453A)])
+                self.cachedSubscribersIcon = renderSettingsIcon(name: "Item List/Icons/Profile", backgroundColors: [UIColor(rgb: 0x0A84FF)])
+                self.cachedCountryIcon = renderSettingsIcon(name: "Item List/Icons/Flag", backgroundColors: [UIColor(rgb: 0xFF9F0A)])
                 
                 self.cachedEmptyIcon = generateSingleColorImage(size: CGSize(width: 30.0, height: 30.0), color: .clear)
                 
@@ -1428,7 +1558,11 @@ final class ComposePollScreenComponent: Component {
             
             let topInset: CGFloat = 16.0
             let bottomInset: CGFloat = 8.0
+            // iPhone Duo: one side's safe inset is the side strip; the right margin is its own and centered
+            // content is centered in the band between the insets. With equal insets these are the old values.
             let sideInset: CGFloat = 16.0 + environment.safeInsets.left
+            let rightSideInset: CGFloat = 16.0 + environment.safeInsets.right
+            let bandCenterX: CGFloat = environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right) / 2.0
             let sectionSpacing: CGFloat = 30.0
             
             if themeUpdated {
@@ -1445,7 +1579,6 @@ final class ComposePollScreenComponent: Component {
             pollTextSectionItems.append(AnyComponentWithIdentity(id: 0, component: AnyComponent(ListComposePollOptionComponent(
                 externalState: self.pollTextInputState,
                 context: component.context,
-                style: .glass,
                 theme: theme,
                 strings: environment.strings,
                 resetText: self.resetPollText.flatMap { resetText in
@@ -1481,7 +1614,6 @@ final class ComposePollScreenComponent: Component {
             pollTextSectionItems.append(AnyComponentWithIdentity(id: 1, component: AnyComponent(ListComposePollOptionComponent(
                 externalState: self.pollDescriptionInputState,
                 context: component.context,
-                style: .glass,
                 theme: theme,
                 strings: environment.strings,
                 resetText: nil,
@@ -1528,7 +1660,7 @@ final class ComposePollScreenComponent: Component {
                     items: pollTextSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let pollTextSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: pollTextSectionSize)
             if let pollTextSectionView = self.pollTextSection.view as? ListSectionComponent.View {
@@ -1552,7 +1684,11 @@ final class ComposePollScreenComponent: Component {
             
             var pollOptionsSectionReadyItems: [ListSectionContentView.ReadyItem] = []
             
-            let processPollOptionItem: (Int) -> Void = { i in
+            // Strong capture on purpose: this closure never escapes update(). Swift 6.4
+            // miscompiles `[weak self]` here (a local closure that also captures a mutable
+            // local): the weak slot is destroyed before the closure is called, so an
+            // NSObject-derived self traps in objc_loadWeak ("not in the weak references table").
+            let processPollOptionItem: (Int) -> Void = { [self] i in
                 let pollOption = self.pollOptions[i]
                 
                 let optionId = pollOption.id
@@ -1597,7 +1733,6 @@ final class ComposePollScreenComponent: Component {
                 pollOptionsSectionItems.append(AnyComponentWithIdentity(id: pollOption.id, component: AnyComponent(ListComposePollOptionComponent(
                     externalState: pollOption.textInputState,
                     context: component.context,
-                    style: .glass,
                     theme: theme,
                     strings: environment.strings,
                     resetText: pollOption.resetText.flatMap { resetText in
@@ -1689,7 +1824,7 @@ final class ComposePollScreenComponent: Component {
                     transition: itemTransition,
                     component: item.component,
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: availableSize.height)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: availableSize.height)
                 )
                 
                 pollOptionsSectionReadyItems.append(ListSectionContentView.ReadyItem(
@@ -1750,7 +1885,7 @@ final class ComposePollScreenComponent: Component {
                     extendsItemHighlightToSection: false,
                     background: .all
                 ),
-                width: availableSize.width - sideInset * 2.0,
+                width: availableSize.width - sideInset - rightSideInset,
                 leftInset: 0.0,
                 readyItems: pollOptionsSectionReadyItems,
                 transition: transition
@@ -1768,7 +1903,7 @@ final class ComposePollScreenComponent: Component {
                     maximumNumberOfLines: 0
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - sectionHeaderSideInset * 2.0, height: 1000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - sectionHeaderSideInset * 2.0, height: 1000.0)
             )
             let pollOptionsSectionHeaderFrame = CGRect(origin: CGPoint(x: sideInset + sectionHeaderSideInset, y: contentHeight), size: pollOptionsSectionHeaderSize)
             if let pollOptionsSectionHeaderView = self.pollOptionsSectionHeader.view {
@@ -1859,7 +1994,7 @@ final class ComposePollScreenComponent: Component {
                 transition: pollOptionsFooterTransition,
                 component: pollOptionsComponent,
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - sectionHeaderSideInset * 2.0, height: 1000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - sectionHeaderSideInset * 2.0, height: 1000.0)
             )
             let pollOptionsSectionFooterFrame = CGRect(origin: CGPoint(x: sideInset + sectionHeaderSideInset, y: contentHeight), size: pollOptionsSectionFooterSize)
             
@@ -2256,6 +2391,140 @@ final class ComposePollScreenComponent: Component {
                     maximumNumberOfLines: 0
                 ))
             }
+            
+            if isChannel {
+                pollSettingsSectionItems.append(AnyComponentWithIdentity(id: "subscribers", component: AnyComponent(ListActionItemComponent(
+                    theme: theme,
+                    style: .glass,
+                    title: AnyComponent(VStack([
+                        AnyComponentWithIdentity(id: AnyHashable(0), component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: environment.strings.CreatePoll_RestrictToSubscribers,
+                                font: Font.regular(presentationData.listsFontSize.baseDisplaySize),
+                                textColor: theme.list.itemPrimaryTextColor
+                            )),
+                            maximumNumberOfLines: 2
+                        ))),
+                        AnyComponentWithIdentity(id: AnyHashable(1), component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: environment.strings.CreatePoll_RestrictToSubscribersInfo,
+                                font: Font.regular(presentationData.listsFontSize.baseDisplaySize * 13.0 / 17.0),
+                                textColor: theme.list.itemSecondaryTextColor
+                            )),
+                            maximumNumberOfLines: 3,
+                            lineSpacing: 0.1
+                        )))
+                    ], alignment: .left, spacing: 4.0)),
+                    verticalAlignment: .middle,
+                    contentInsets: UIEdgeInsets(top: 10.0, left: 0.0, bottom: 10.0, right: 0.0),
+                    leftIcon: .custom(AnyComponentWithIdentity(id: 0, component: AnyComponent(
+                        Image(image: self.cachedSubscribersIcon, size: CGSize(width: 30.0, height: 30.0))
+                    )), false),
+                    accessory: .toggle(ListActionItemComponent.Toggle(style: .regular, isOn: self.restrictToSubscribers, action: { [weak self] _ in
+                        guard let self else {
+                            return
+                        }
+                        self.restrictToSubscribers = !self.restrictToSubscribers
+                        self.state?.updated(transition: .spring(duration: 0.4))
+                    })),
+                    action: nil
+                ))))
+                
+                pollSettingsSectionItems.append(AnyComponentWithIdentity(id: "limitCountry", component: AnyComponent(ListActionItemComponent(
+                    theme: theme,
+                    style: .glass,
+                    title: AnyComponent(VStack([
+                        AnyComponentWithIdentity(id: AnyHashable(0), component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: environment.strings.CreatePoll_LimitCountry,
+                                font: Font.regular(presentationData.listsFontSize.baseDisplaySize),
+                                textColor: theme.list.itemPrimaryTextColor
+                            )),
+                            maximumNumberOfLines: 2
+                        ))),
+                        AnyComponentWithIdentity(id: AnyHashable(1), component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: environment.strings.CreatePoll_LimitCountryInfo,
+                                font: Font.regular(presentationData.listsFontSize.baseDisplaySize * 13.0 / 17.0),
+                                textColor: theme.list.itemSecondaryTextColor
+                            )),
+                            maximumNumberOfLines: 3,
+                            lineSpacing: 0.1
+                        )))
+                    ], alignment: .left, spacing: 4.0)),
+                    verticalAlignment: .middle,
+                    contentInsets: UIEdgeInsets(top: 10.0, left: 0.0, bottom: 10.0, right: 0.0),
+                    leftIcon: .custom(AnyComponentWithIdentity(id: 0, component: AnyComponent(
+                        Image(image: self.cachedCountryIcon, size: CGSize(width: 30.0, height: 30.0))
+                    )), false),
+                    accessory: .toggle(ListActionItemComponent.Toggle(style: .regular, isOn: self.limitByCountry, action: { [weak self] _ in
+                        guard let self else {
+                            return
+                        }
+                        self.limitByCountry = !self.limitByCountry
+                        self.state?.updated(transition: .spring(duration: 0.4))
+                        
+                        if self.limitByCountry {
+                            if !self.didSetupCountries {
+                                let countriesConfiguration = component.context.currentCountriesConfiguration.with { $0 }
+                                AuthorizationSequenceCountrySelectionController.setupCountryCodes(countries: countriesConfiguration.countries, codesByPrefix: countriesConfiguration.countriesByPrefix)
+                            }
+                            self.scrollView.setContentOffset(CGPoint(x: 0.0, y: self.scrollView.contentSize.height - self.scrollView.bounds.size.height), animated: true)
+                        }
+                    })),
+                    action: nil
+                ))))
+                
+                if self.limitByCountry {
+                    var value: String
+                    if self.limitToCountries.count > 1 {
+                        value = environment.strings.CreatePoll_AllowedCountries_Countries(Int32(self.limitToCountries.count))
+                    } else if self.limitToCountries.count == 1, let countryCode = self.limitToCountries.first {
+                        if countryCode == "FT" {
+                            value = "Fragment"
+                        } else {
+                            value = self.currentLocale?.localizedString(forRegionCode: countryCode) ?? countryCode
+                        }
+                    } else {
+                        value = ""
+                    }
+                    
+                    pollSettingsSectionItems.append(AnyComponentWithIdentity(id: "countries", component: AnyComponent(ListActionItemComponent(
+                        theme: theme,
+                        style: .glass,
+                        title: AnyComponent(VStack([
+                            AnyComponentWithIdentity(id: AnyHashable(0), component: AnyComponent(MultilineTextComponent(
+                                text: .plain(NSAttributedString(
+                                    string: environment.strings.CreatePoll_AllowedCountries,
+                                    font: Font.regular(presentationData.listsFontSize.baseDisplaySize),
+                                    textColor: theme.list.itemPrimaryTextColor
+                                )),
+                                maximumNumberOfLines: 2
+                            )))
+                        ], alignment: .left, spacing: 4.0)),
+                        verticalAlignment: .middle,
+                        leftIcon: .custom(AnyComponentWithIdentity(id: 0, component: AnyComponent(
+                            Image(image: self.cachedEmptyIcon, size: CGSize(width: 30.0, height: 30.0))
+                        )), false),
+                        icon: ListActionItemComponent.Icon(component: AnyComponentWithIdentity(id: 0, component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: value,
+                                font: Font.regular(presentationData.listsFontSize.baseDisplaySize),
+                                textColor: environment.theme.list.itemSecondaryTextColor
+                            )),
+                            maximumNumberOfLines: 1
+                        )))),
+                        accessory: .arrow,
+                        action: { [weak self] view in
+                            guard let self else {
+                                return
+                            }
+                            self.deactivateInput()
+                            self.openCountriesSelection()
+                        }
+                    ))))
+                }
+            }
                     
             let pollSettingsSectionSize = self.pollSettingsSection.update(
                 transition: transition,
@@ -2274,7 +2543,7 @@ final class ComposePollScreenComponent: Component {
                     items: pollSettingsSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let pollSettingsSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: pollSettingsSectionSize)
             if let pollSettingsSectionView = self.pollSettingsSection.view {
@@ -2316,7 +2585,6 @@ final class ComposePollScreenComponent: Component {
                         AnyComponentWithIdentity(id: 0, component: AnyComponent(ListComposePollOptionComponent(
                             externalState: self.quizAnswerTextInputState,
                             context: component.context,
-                            style: .glass,
                             theme: theme,
                             strings: environment.strings,
                             resetText: self.resetQuizAnswerText.flatMap { resetText in
@@ -2355,7 +2623,7 @@ final class ComposePollScreenComponent: Component {
                     ]
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             self.resetQuizAnswerText = nil
             let quizAnswerSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + quizAnswerSectionHeight), size: quizAnswerSectionSize)
@@ -2528,10 +2796,10 @@ final class ComposePollScreenComponent: Component {
                         }
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 100.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 100.0)
                 )
                 
-                let viewFrame = CGRect(origin: CGPoint(x: min(availableSize.width - sideInset - viewSize.width, max(sideInset, floor(globalPosition.x - viewSize.width / 2.0))), y: globalPosition.y - 4.0 - viewSize.height), size: viewSize)
+                let viewFrame = CGRect(origin: CGPoint(x: min(availableSize.width - rightSideInset - viewSize.width, max(sideInset, floor(globalPosition.x - viewSize.width / 2.0))), y: globalPosition.y - 4.0 - viewSize.height), size: viewSize)
                 currentEmojiSuggestionView.frame = viewFrame
                 if let componentView = currentEmojiSuggestionView.componentView as? EmojiSuggestionsComponent.View {
                     componentView.adjustBackground(relativePositionX: floor(globalPosition.x + 10.0))
@@ -2612,14 +2880,33 @@ final class ComposePollScreenComponent: Component {
                 environment: {},
                 containerSize: barButtonSize
             )
-            let cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
-            if let cancelButtonView = self.cancelButton.view {
-                if cancelButtonView.superview == nil {
-                    component.overNavigationContainer.addSubview(cancelButtonView)
-                }
-                transition.setFrame(view: cancelButtonView, frame: cancelButtonFrame)
+            // iPhone Duo: with a side strip the screen's own Close leaves the header row for the strip, centred where a
+            // standard bar's back or close goes. The strip reaches below the bar, so the button then stands above the bar
+            // in the screen's view (as the bar's own strip button does) rather than inside it.
+            let sideColumnButtonFrame = environment.sideColumnNavigationButtonFrame
+            let cancelButtonFrame: CGRect
+            if let sideColumnButtonFrame {
+                cancelButtonFrame = CGRect(origin: CGPoint(x: floorToScreenPixels(sideColumnButtonFrame.midX - cancelButtonSize.width * 0.5), y: floorToScreenPixels(sideColumnButtonFrame.midY - cancelButtonSize.height * 0.5)), size: cancelButtonSize)
+            } else {
+                cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
             }
-            
+            if let cancelButtonView = self.cancelButton.view {
+                var cancelButtonTransition = transition
+                if sideColumnButtonFrame != nil, let navigationBarView = environment.controller()?.navigationBar?.view, let screenView = navigationBarView.superview {
+                    if cancelButtonView.superview !== screenView {
+                        screenView.insertSubview(cancelButtonView, aboveSubview: navigationBarView)
+                        cancelButtonTransition = .immediate
+                    }
+                } else if cancelButtonView.superview !== component.overNavigationContainer {
+                    let isMoving = cancelButtonView.superview != nil
+                    component.overNavigationContainer.addSubview(cancelButtonView)
+                    if isMoving {
+                        cancelButtonTransition = .immediate
+                    }
+                }
+                cancelButtonTransition.setFrame(view: cancelButtonView, frame: cancelButtonFrame)
+            }
+
             let validatedInput = self.validatedInput()
             var isValid = false
             if case .ready = validatedInput {
@@ -2672,9 +2959,11 @@ final class ComposePollScreenComponent: Component {
                 environment: {},
                 containerSize: CGSize(width: 200.0, height: 40.0)
             )
-            var titleFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - titleSize.width) / 2.0), y: floorToScreenPixels((environment.navigationHeight - titleSize.height) / 2.0) + 3.0), size: titleSize)
+            // With Close in the side strip (iPhone Duo) the row starts at the band's edge.
+            let leftClusterMaxX = sideColumnButtonFrame != nil ? environment.safeInsets.left : cancelButtonFrame.maxX
+            var titleFrame = CGRect(origin: CGPoint(x: floorToScreenPixels(bandCenterX - titleSize.width / 2.0), y: floorToScreenPixels((environment.navigationHeight - titleSize.height) / 2.0) + 3.0), size: titleSize)
             if titleFrame.maxX > doneButtonFrame.minX - 16.0 {
-                titleFrame.origin.x = cancelButtonFrame.maxX + floorToScreenPixels((doneButtonFrame.minX - cancelButtonFrame.maxX) - titleSize.width) / 2.0
+                titleFrame.origin.x = leftClusterMaxX + floorToScreenPixels((doneButtonFrame.minX - leftClusterMaxX) - titleSize.width) / 2.0
             }
                 
             if let titleView = self.title.view {
@@ -2911,7 +3200,7 @@ public class ComposePollScreen: ViewControllerComponentContainer, AttachmentCont
             text = presentationData.strings.CreatePoll_QuestionNeeded
         case .optionsNeeded:
             title = nil
-            text = presentationData.strings.CreatePoll_OptionsNeeded
+            text = componentView.isQuiz ? presentationData.strings.CreatePoll_OptionsNeeded : presentationData.strings.CreatePoll_OptionsNeededOne
         case .quizCorrectOptionNeeded:
             title = nil
             if componentView.effectiveIsMultiAnswer {
@@ -2919,6 +3208,9 @@ public class ComposePollScreen: ViewControllerComponentContainer, AttachmentCont
             } else {
                 text = presentationData.strings.CreatePoll_QuizCorrectOptionNeeded
             }
+        case .countriesNeeded:
+            title = nil
+            text = presentationData.strings.CreatePoll_QuizCountryNeeded
         }
         
         let controller = UndoOverlayController(
@@ -2983,7 +3275,7 @@ private final class ComposePollContextReferenceContentSource: ContextReferenceCo
     }
     
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
-        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: UIScreen.main.bounds, insets: UIEdgeInsets(top: -4.0, left: 0.0, bottom: -4.0, right: 0.0))
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds, insets: UIEdgeInsets(top: -4.0, left: 0.0, bottom: -4.0, right: 0.0))
     }
 }
 

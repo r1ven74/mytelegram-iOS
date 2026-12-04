@@ -27,6 +27,8 @@ final class PostboxTransaction {
     let currentPendingMessageActionsOperations: [PendingMessageActionsOperation]
     let currentUpdatedMessageActionsSummaries: [PendingMessageActionsSummaryKey: Int32]
     let currentUpdatedMessageTagSummaries: [MessageHistoryTagsSummaryKey: MessageHistoryTagNamespaceSummary]
+    /// The unread counters' stats this transaction changed (`MessageCountersIndex`); nil: the key's stats went.
+    let currentUpdatedMessageCounterStats: [MessageCounterKey: MessageCounterStats?]
     let currentInvalidateMessageTagSummaries: [InvalidatedMessageHistoryTagsSummaryEntryOperation]
     let currentUpdatedPendingPeerNotificationSettings: Set<PeerId>
     
@@ -107,7 +109,7 @@ final class PostboxTransaction {
         if replaceRemoteContactCount != nil {
             return false
         }
-        if let replaceContactPeerIds = replaceContactPeerIds, !replaceContactPeerIds.isEmpty {
+        if replaceContactPeerIds != nil {
             return false
         }
         if currentUpdatedMasterClientId != nil {
@@ -159,6 +161,9 @@ final class PostboxTransaction {
             return false
         }
         if !self.currentUpdatedMessageTagSummaries.isEmpty {
+            return false
+        }
+        if !self.currentUpdatedMessageCounterStats.isEmpty {
             return false
         }
         if !self.currentInvalidateMessageTagSummaries.isEmpty {
@@ -264,6 +269,7 @@ final class PostboxTransaction {
         currentPendingMessageActionsOperations: [PendingMessageActionsOperation],
         currentUpdatedMessageActionsSummaries: [PendingMessageActionsSummaryKey: Int32],
         currentUpdatedMessageTagSummaries: [MessageHistoryTagsSummaryKey: MessageHistoryTagNamespaceSummary],
+        currentUpdatedMessageCounterStats: [MessageCounterKey: MessageCounterStats?],
         currentInvalidateMessageTagSummaries: [InvalidatedMessageHistoryTagsSummaryEntryOperation],
         currentUpdatedPendingPeerNotificationSettings: Set<PeerId>,
         replacedAdditionalChatListItems: [AdditionalChatListItem]?,
@@ -320,6 +326,7 @@ final class PostboxTransaction {
         self.currentPendingMessageActionsOperations = currentPendingMessageActionsOperations
         self.currentUpdatedMessageActionsSummaries = currentUpdatedMessageActionsSummaries
         self.currentUpdatedMessageTagSummaries = currentUpdatedMessageTagSummaries
+        self.currentUpdatedMessageCounterStats = currentUpdatedMessageCounterStats
         self.currentInvalidateMessageTagSummaries = currentInvalidateMessageTagSummaries
         self.currentUpdatedPendingPeerNotificationSettings = currentUpdatedPendingPeerNotificationSettings
         self.currentUpdatedMasterClientId = currentUpdatedMasterClientId

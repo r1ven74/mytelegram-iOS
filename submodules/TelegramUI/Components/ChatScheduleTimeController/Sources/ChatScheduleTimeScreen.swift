@@ -13,10 +13,12 @@ import SheetComponent
 import ButtonComponent
 import PlainButtonComponent
 import BundleIconComponent
+import LottieAnimationComponent
 import GlassBackgroundComponent
 import GlassBarButtonComponent
 import DatePickerNode
 import UndoUI
+import TooltipUI
 
 private let calendar = Calendar(identifier: .gregorian)
 
@@ -37,6 +39,9 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
     let currentRepeatPeriod: Int32?
     let suggestedTime: Int32?
     let minimalTime: Int32?
+    let silentPosting: Bool
+    /// The size of the screen the sheet rises in, to keep the header clear of a top corner block it can reach.
+    let screenSize: CGSize
     let externalState: ExternalState
     let dismiss: () -> Void
     
@@ -47,6 +52,8 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
         currentRepeatPeriod: Int32?,
         suggestedTime: Int32?,
         minimalTime: Int32?,
+        silentPosting: Bool,
+        screenSize: CGSize,
         externalState: ExternalState,
         dismiss: @escaping () -> Void
     ) {
@@ -56,16 +63,23 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
         self.currentRepeatPeriod = currentRepeatPeriod
         self.suggestedTime = suggestedTime
         self.minimalTime = minimalTime
+        self.silentPosting = silentPosting
+        self.screenSize = screenSize
         self.externalState = externalState
         self.dismiss = dismiss
     }
     
     static func ==(lhs: ChatScheduleTimeSheetContentComponent, rhs: ChatScheduleTimeSheetContentComponent) -> Bool {
+        if lhs.screenSize != rhs.screenSize {
+            return false
+        }
         return true
     }
     
     final class View: UIView {
         private let cancel = ComponentView<Empty>()
+        private let silent = ComponentView<Empty>()
+        
         private let title = ComponentView<Empty>()
         private let button = ComponentView<Empty>()
         private let secondaryButton = ComponentView<Empty>()
@@ -93,13 +107,15 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
         
         private var monthHeight: CGFloat?
         
+        private var isSilentPosting = false
+        
         private var date: Date?
         private var minDate: Date?
         private var maxDate: Date?
         
         private var isPickingTime = false
         private var isPickingRepeatPeriod = false
-        
+                
         private var repeatPeriod: Int32?
         
         private let dateFormatter: DateFormatter
@@ -144,6 +160,70 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
             }
         }
         
+        private func presentSilentPostingTooltip() {
+            guard let component = self.component, let sourceView = self.silent.view else {
+                return
+            }
+
+            let peerId: EnginePeer.Id?
+            switch component.mode {
+            case let .scheduledMessages(peerIdValue, _):
+                peerId = peerIdValue
+            case .reminders:
+                peerId = component.context.account.peerId
+            default:
+                peerId = nil
+            }
+            guard let peerId else {
+                return
+            }
+            
+            let isSilentPosting = self.isSilentPosting
+            let _ = (component.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
+            |> deliverOnMainQueue).start(next: { [weak self] peer in
+                guard let self, let peer, let environment = self.environment, let controller = self.environment?.controller() else {
+                    return
+                }
+                var isChannel = false
+                if case let .channel(channel) = peer, case .broadcast = channel.info {
+                    isChannel = true
+                }
+                let text: String
+                if case let .user(user) = peer {
+                    if user.id == component.context.account.peerId {
+                        if isSilentPosting {
+                            text = environment.strings.ScheduleMessage_SilentPosting_YouEnabled
+                        } else {
+                            text = environment.strings.ScheduleMessage_SilentPosting_YouDisabled
+                        }
+                    } else {
+                        if isSilentPosting {
+                            text = environment.strings.ScheduleMessage_SilentPosting_UserEnabled(peer.compactDisplayTitle).string
+                        } else {
+                            text = environment.strings.ScheduleMessage_SilentPosting_UserDisabled(peer.compactDisplayTitle).string
+                        }
+                    }
+                } else if isChannel {
+                    if isSilentPosting {
+                        text = environment.strings.ScheduleMessage_SilentPosting_ChannelEnabled
+                    } else {
+                        text = environment.strings.ScheduleMessage_SilentPosting_ChannelDisabled
+                    }
+                } else {
+                    if isSilentPosting {
+                        text = environment.strings.ScheduleMessage_SilentPosting_GroupEnabled
+                    } else {
+                        text = environment.strings.ScheduleMessage_SilentPosting_GroupDisabled
+                    }
+                }
+
+                let sourceFrame = sourceView.convert(sourceView.bounds, to: nil)
+                controller.present(TooltipScreen(account: component.context.account, sharedContext: component.context.sharedContext, text: .plain(text: text), style: .default, icon: .none, location: .point(sourceFrame, .bottom), shouldDismissOnTouch: { _, _ in
+                    return .dismiss(consume: false)
+                }), in: .window(.root))
+            })
+        }
+        
         func update(component: ChatScheduleTimeSheetContentComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
             self.isUpdating = true
             defer {
@@ -157,6 +237,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
             self.environment = environment
             
             if self.component == nil {
+                self.isSilentPosting = component.silentPosting
                 switch component.mode {
                 case .format, .search:
                     self.minDate = Date(timeIntervalSince1970: 0.0)
@@ -184,40 +265,6 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
             var contentHeight: CGFloat = 0.0
             contentHeight += 30.0
                         
-            let barButtonSize = CGSize(width: 44.0, height: 44.0)
-            let cancelSize = self.cancel.update(
-                transition: transition,
-                component: AnyComponent(
-                    GlassBarButtonComponent(
-                        size: barButtonSize,
-                        backgroundColor: nil,
-                        isDark: environment.theme.overallDarkAppearance,
-                        state: .glass,
-                        component: AnyComponentWithIdentity(id: "close", component: AnyComponent(
-                            BundleIconComponent(
-                                name: "Navigation/Close",
-                                tintColor: environment.theme.chat.inputPanel.panelControlColor
-                            )
-                        )),
-                        action: { [weak self] _ in
-                            guard let self, let component = self.component else {
-                                return
-                            }
-                            component.dismiss()
-                        }
-                    )
-                ),
-                environment: {},
-                containerSize: barButtonSize
-            )
-            let cancelFrame = CGRect(origin: CGPoint(x: 16.0, y: 16.0), size: cancelSize)
-            if let cancelView = self.cancel.view {
-                if cancelView.superview == nil {
-                    self.addSubview(cancelView)
-                }
-                transition.setFrame(view: cancelView, frame: cancelFrame)
-            }
-            
             let title: String
             switch component.mode {
             case .scheduledMessages:
@@ -229,8 +276,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
             case .poll:
                 title = strings.CreatePoll_Deadline_Title
             case .search:
-                //TODO:localize
-                title = "Search"
+                title = strings.Conversation_CalendarSearch_Title
             }
             let titleSize = self.title.update(
                 transition: transition,
@@ -318,74 +364,82 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                 contentHeight += pickerHeight
             }
             
-            transition.setFrame(layer: self.topSeparator, frame: CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: CGSize(width: availableSize.width - sideInset * 2.0, height: UIScreenPixel)))
-            self.topSeparator.backgroundColor = environment.theme.list.itemBlocksSeparatorColor.cgColor
-            if self.topSeparator.superlayer == nil {
-                self.layer.addSublayer(self.topSeparator)
-            }
-            
-            let timeTitleSize = self.timeTitle.update(
-                transition: transition,
-                component: AnyComponent(
-                    Text(text: strings.ScheduleMessage_Time, font: Font.regular(17.0), color: environment.theme.actionSheet.primaryTextColor)
-                ),
-                environment: {},
-                containerSize: availableSize
-            )
-            let timeTitleFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + 16.0), size: timeTitleSize)
-            if let timeTitleView = self.timeTitle.view {
-                if timeTitleView.superview == nil {
-                    self.addSubview(timeTitleView)
-                }
-                transition.setFrame(view: timeTitleView, frame: timeTitleFrame)
-            }
-            
             let date = self.date ?? Date()
+            var timeValueFrame: CGRect?
             
-            var t: time_t = Int(date.timeIntervalSince1970)
-            var timeinfo = tm()
-            localtime_r(&t, &timeinfo);
-            
-            let timeString = stringForShortTimestamp(hours: Int32(timeinfo.tm_hour), minutes: Int32(timeinfo.tm_min), dateTimeFormat: environment.dateTimeFormat)
-            let timeValueSize = self.timeValue.update(
-                transition: transition,
-                component: AnyComponent(
-                    PlainButtonComponent(
-                        content: AnyComponent(
-                            ButtonContentComponent(
-                                theme: environment.theme,
-                                text: timeString,
-                                isActive: self.isPickingTime,
-                                isLocked: false
-                            )
-                        ),
-                        action: { [weak self] in
-                            guard let self else {
-                                return
-                            }
-                            if self.isPickingRepeatPeriod {
-                                self.isPickingRepeatPeriod = false
-                            } else {
-                                self.isPickingTime = !self.isPickingTime
-                            }
-                            self.state?.updated()
-                        },
-                        animateScale: false
-                    )
-                ),
-                environment: {
-                },
-                containerSize: availableSize
-            )
-            let timeValueFrame = CGRect(origin: CGPoint(x: availableSize.width - sideInset - timeValueSize.width, y: contentHeight + 10.0), size: timeValueSize)
-            if let timeValueView = self.timeValue.view {
-                if timeValueView.superview == nil {
-                    self.addSubview(timeValueView)
+            switch component.mode {
+            case .search:
+                break
+            default:
+                transition.setFrame(layer: self.topSeparator, frame: CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: CGSize(width: availableSize.width - sideInset * 2.0, height: UIScreenPixel)))
+                self.topSeparator.backgroundColor = environment.theme.list.itemBlocksSeparatorColor.cgColor
+                if self.topSeparator.superlayer == nil {
+                    self.layer.addSublayer(self.topSeparator)
                 }
-                transition.setFrame(view: timeValueView, frame: timeValueFrame)
+                
+                let timeTitleSize = self.timeTitle.update(
+                    transition: transition,
+                    component: AnyComponent(
+                        Text(text: strings.ScheduleMessage_Time, font: Font.regular(17.0), color: environment.theme.actionSheet.primaryTextColor)
+                    ),
+                    environment: {},
+                    containerSize: availableSize
+                )
+                let timeTitleFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + 16.0), size: timeTitleSize)
+                if let timeTitleView = self.timeTitle.view {
+                    if timeTitleView.superview == nil {
+                        self.addSubview(timeTitleView)
+                    }
+                    transition.setFrame(view: timeTitleView, frame: timeTitleFrame)
+                }
+                
+                var t: time_t = Int(date.timeIntervalSince1970)
+                var timeinfo = tm()
+                localtime_r(&t, &timeinfo);
+                
+                let timeString = stringForShortTimestamp(hours: Int32(timeinfo.tm_hour), minutes: Int32(timeinfo.tm_min), dateTimeFormat: environment.dateTimeFormat)
+                let timeValueSize = self.timeValue.update(
+                    transition: transition,
+                    component: AnyComponent(
+                        PlainButtonComponent(
+                            content: AnyComponent(
+                                ButtonContentComponent(
+                                    theme: environment.theme,
+                                    text: timeString,
+                                    isActive: self.isPickingTime,
+                                    isLocked: false
+                                )
+                            ),
+                            action: { [weak self] in
+                                guard let self else {
+                                    return
+                                }
+                                if self.isPickingRepeatPeriod {
+                                    self.isPickingRepeatPeriod = false
+                                } else {
+                                    self.isPickingTime = !self.isPickingTime
+                                }
+                                self.state?.updated()
+                            },
+                            animateScale: false,
+                            accessibility: ComponentAccessibility(label: strings.ScheduleMessage_Time, value: timeString, traits: self.isPickingTime ? .selected : [])
+                        )
+                    ),
+                    environment: {
+                    },
+                    containerSize: availableSize
+                )
+                let timeValueFrameValue = CGRect(origin: CGPoint(x: availableSize.width - sideInset - timeValueSize.width, y: contentHeight + 10.0), size: timeValueSize)
+                timeValueFrame = timeValueFrameValue
+                if let timeValueView = self.timeValue.view {
+                    if timeValueView.superview == nil {
+                        self.addSubview(timeValueView)
+                    }
+                    transition.setFrame(view: timeValueView, frame: timeValueFrameValue)
+                }
+                
+                contentHeight += 56.0
             }
-            
-            contentHeight += 56.0
             
             var repeatValueFrame = CGRect()
             if case .format = component.mode {
@@ -463,7 +517,8 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                                     self.isPickingRepeatPeriod = !self.isPickingRepeatPeriod
                                 }
                                 self.state?.updated()
-                            }
+                            },
+                            accessibility: ComponentAccessibility(label: strings.ScheduleMessage_Repeat, value: repeatString, traits: self.isPickingRepeatPeriod ? .selected : [])
                         )
                     ),
                     environment: {
@@ -504,11 +559,10 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
             case .poll:
                 buttonTitle = strings.CreatePoll_Deadline_SetDeadline
             case .search:
-                //TODO:localize
-                buttonTitle = "Done"
+                buttonTitle = strings.Conversation_CalendarSearch_Done
             }
                 
-            let buttonSideInset: CGFloat = 30.0
+            let buttonInsets = ContainerViewLayout.concentricInsets(bottomInset: environment.safeInsets.bottom, innerDiameter: 52.0, sideInset: 30.0)
             let buttonSize = self.button.update(
                 transition: transition,
                 component: AnyComponent(ButtonComponent(
@@ -530,16 +584,17 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                         controller.completion(
                             ChatScheduleTimeScreen.Result(
                                 time: Int32(self.date?.timeIntervalSince1970 ?? 0),
-                                repeatPeriod: self.repeatPeriod
+                                repeatPeriod: self.repeatPeriod,
+                                silentPosting: self.isSilentPosting
                             )
                         )
                         component.dismiss()
                     }
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - buttonSideInset * 2.0, height: 52.0)
+                containerSize: CGSize(width: availableSize.width - buttonInsets.left - buttonInsets.right, height: 52.0)
             )
-            let buttonFrame = CGRect(origin: CGPoint(x: buttonSideInset, y: contentHeight), size: buttonSize)
+            let buttonFrame = CGRect(origin: CGPoint(x: buttonInsets.left, y: contentHeight), size: buttonSize)
             if let buttonView = self.button.view {
                 if buttonView.superview == nil {
                     self.addSubview(buttonView)
@@ -562,12 +617,12 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                     component: AnyComponent(ButtonComponent(
                         background: ButtonComponent.Background(
                             style: .glass,
-                            color: environment.theme.list.itemDestructiveColor.withMultipliedAlpha(0.1),
-                            foreground: environment.theme.list.itemDestructiveColor,
-                            pressedColor: environment.theme.list.itemDestructiveColor.withMultipliedAlpha(0.8),
+                            color: environment.theme.list.itemAccentColor.withMultipliedAlpha(0.1),
+                            foreground: environment.theme.list.itemAccentColor,
+                            pressedColor: environment.theme.list.itemAccentColor.withMultipliedAlpha(0.8),
                         ),
                         content: AnyComponentWithIdentity(id: AnyHashable(0 as Int), component: AnyComponent(
-                            Text(text: strings.Conversation_FormatDate_RemoveDate, font: Font.semibold(17.0), color: environment.theme.list.itemDestructiveColor)
+                            Text(text: strings.Conversation_FormatDate_RemoveDate, font: Font.semibold(17.0), color: environment.theme.list.itemAccentColor)
                         )),
                         isEnabled: true,
                         displaysProgress: false,
@@ -578,16 +633,17 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                             controller.completion(
                                 ChatScheduleTimeScreen.Result(
                                     time: 0,
-                                    repeatPeriod: nil
+                                    repeatPeriod: nil,
+                                    silentPosting: false
                                 )
                             )
                             component.dismiss()
                         }
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - buttonSideInset * 2.0, height: 52.0)
+                    containerSize: CGSize(width: availableSize.width - buttonInsets.left - buttonInsets.right, height: 52.0)
                 )
-                let buttonFrame = CGRect(origin: CGPoint(x: buttonSideInset, y: contentHeight), size: buttonSize)
+                let buttonFrame = CGRect(origin: CGPoint(x: buttonInsets.left, y: contentHeight), size: buttonSize)
                 if let buttonView = self.secondaryButton.view {
                     if buttonView.superview == nil {
                         self.addSubview(buttonView)
@@ -595,7 +651,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                     transition.setFrame(view: buttonView, frame: buttonFrame)
                 }
                 contentHeight += buttonSize.height
-            } else if case .scheduledMessages(true) = component.mode {
+            } else if case .scheduledMessages(_, true) = component.mode {
                 contentHeight += 8.0
                 
                 let buttonSize = self.secondaryButton.update(
@@ -619,16 +675,17 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                             controller.completion(
                                 ChatScheduleTimeScreen.Result(
                                     time: scheduleWhenOnlineTimestamp,
-                                    repeatPeriod: nil
+                                    repeatPeriod: nil,
+                                    silentPosting: self.isSilentPosting
                                 )
                             )
                             component.dismiss()
                         }
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - buttonSideInset * 2.0, height: 52.0)
+                    containerSize: CGSize(width: availableSize.width - buttonInsets.left - buttonInsets.right, height: 52.0)
                 )
-                let buttonFrame = CGRect(origin: CGPoint(x: buttonSideInset, y: contentHeight), size: buttonSize)
+                let buttonFrame = CGRect(origin: CGPoint(x: buttonInsets.left, y: contentHeight), size: buttonSize)
                 if let buttonView = self.secondaryButton.view {
                     if buttonView.superview == nil {
                         self.addSubview(buttonView)
@@ -637,19 +694,28 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                 }
                 contentHeight += buttonSize.height
             }
-            
-            let bottomPanelPadding: CGFloat = 15.0
-            let bottomInset: CGFloat = environment.safeInsets.bottom > 0.0 ? environment.safeInsets.bottom + 5.0 : bottomPanelPadding
-            contentHeight += bottomInset
+            contentHeight += buttonInsets.bottom
             
             let contentSize = CGSize(width: availableSize.width, height: contentHeight)
             
-            if self.isPickingTime {
+            // The calendar's header row (month arrows) keeps clear of a top corner block the sheet rises beside (iPhone
+            // Duo, folded portrait: 84x170 at the top right), as the mute button does; see `sheetHeaderCornerInsets`.
+            if let datePicker = self.datePicker {
+                var headerTrailingInset: CGFloat = 0.0
+                if environment.safeInsets.left > 0.0 || environment.safeInsets.right > 0.0 || environment.navigationBarTrailingButtonsInset > 0.0 {
+                    let sheetMinY = component.screenSize.height - contentHeight - 6.0
+                    headerTrailingInset = sheetHeaderCornerInsets(containerWidth: component.screenSize.width, sheetMinX: floorToScreenPixels((component.screenSize.width - availableSize.width) / 2.0), sheetWidth: availableSize.width, sheetMinY: sheetMinY + datePicker.frame.minY, reservedCorners: environment.reservedCorners).right
+                }
+                datePicker.headerTrailingInset = headerTrailingInset
+            }
+            
+            if self.isPickingTime, let timeValueFrame {
                 let _ = self.timePicker.update(
                     transition: transition,
                     component: AnyComponent(
                         MenuComponent(
                             theme: environment.theme,
+                            strings: strings,
                             sourceFrame: timeValueFrame,
                             component: AnyComponent(TimeMenuComponent(
                                 value: self.date ?? Date(),
@@ -706,6 +772,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
                     component: AnyComponent(
                         MenuComponent(
                             theme: environment.theme,
+                            strings: strings,
                             sourceFrame: repeatValueFrame,
                             component: AnyComponent(RepeatMenuComponent(
                                 theme: environment.theme,
@@ -784,6 +851,102 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
             
             component.externalState.repeatValueFrame = repeatValueFrame
             
+            let barButtonSize = CGSize(width: 44.0, height: 44.0)
+            let cancelSize = self.cancel.update(
+                transition: transition,
+                component: AnyComponent(
+                    GlassBarButtonComponent(
+                        size: barButtonSize,
+                        backgroundColor: nil,
+                        isDark: environment.theme.overallDarkAppearance,
+                        state: .glass,
+                        component: AnyComponentWithIdentity(id: "close", component: AnyComponent(
+                            BundleIconComponent(
+                                name: "Navigation/Close",
+                                tintColor: environment.theme.chat.inputPanel.panelControlColor
+                            )
+                        )),
+                        action: { [weak self] _ in
+                            guard let self, let component = self.component else {
+                                return
+                            }
+                            component.dismiss()
+                        }
+                    )
+                ),
+                environment: {},
+                containerSize: barButtonSize
+            )
+            let cancelFrame = CGRect(origin: CGPoint(x: 16.0, y: 16.0), size: cancelSize)
+            if let cancelView = self.cancel.view {
+                if cancelView.superview == nil {
+                    self.addSubview(cancelView)
+                }
+                transition.setFrame(view: cancelView, frame: cancelFrame)
+            }
+            
+            switch component.mode {
+            case .scheduledMessages, .reminders:
+                let silentSize = self.silent.update(
+                    transition: transition,
+                    component: AnyComponent(
+                        GlassBarButtonComponent(
+                            size: barButtonSize,
+                            backgroundColor: nil,
+                            isDark: environment.theme.overallDarkAppearance,
+                            state: .glass,
+                            component: AnyComponentWithIdentity(id: "silent", component: AnyComponent(
+                                LottieAnimationComponent(
+                                    animation: LottieAnimationComponent.AnimationItem(
+                                        name: self.isSilentPosting ? "NavigationMuteOn" : "NavigationMuteOff",
+                                        mode: !transition.animation.isImmediate ? .animating(loop: false) : .still(position: .end),
+                                        range: nil,
+                                        waitForCompletion: false
+                                    ),
+                                    colors: ["__allcolors__": environment.theme.chat.inputPanel.panelControlColor],
+                                    size: CGSize(width: 30.0, height: 30.0)
+                                )
+                            )),
+                            action: { [weak self] _ in
+                                guard let self else {
+                                    return
+                                }
+                                self.isSilentPosting = !self.isSilentPosting
+                                self.state?.updated(transition: .easeInOut(duration: 0.2))
+                                
+                                self.presentSilentPostingTooltip()
+                            },
+                            accessibility: ComponentAccessibility(label: strings.Conversation_SendMessage_SendSilently, value: self.isSilentPosting ? strings.VoiceOver_Common_On : strings.VoiceOver_Common_Off)
+                        )
+                    ),
+                    environment: {},
+                    containerSize: barButtonSize
+                )
+                // A tall sheet rises beside the status corner (iPhone Duo, folded portrait: 84x170 at the top right): the
+                // button keeps clear of it. The sheet is bottom-anchored and centred, its top `contentHeight` (and the glass
+                // inset) up. In landscape the sheet keeps to the band beside the strip, where its environment has no side
+                // insets, and needs nothing.
+                var sheetCornerRightInset: CGFloat = 0.0
+                if environment.safeInsets.left > 0.0 || environment.safeInsets.right > 0.0 || environment.navigationBarTrailingButtonsInset > 0.0 {
+                    sheetCornerRightInset = sheetHeaderCornerInsets(containerWidth: component.screenSize.width, sheetMinX: floorToScreenPixels((component.screenSize.width - availableSize.width) / 2.0), sheetWidth: availableSize.width, sheetMinY: component.screenSize.height - contentHeight - 6.0, reservedCorners: environment.reservedCorners).right
+                }
+                let silentFrame = CGRect(origin: CGPoint(x: availableSize.width - 16.0 - sheetCornerRightInset - silentSize.width, y: 16.0), size: silentSize)
+                if sheetCornerRightInset > 0.0, let titleView = self.title.view {
+                    // The title stays between Cancel and the moved button (a long localized title would reach it).
+                    let titleMinX = (self.cancel.view?.frame.maxX ?? 60.0) + 8.0
+                    let titleOrigin = CGPoint(x: horizontallyCenteredOrigin(width: titleView.bounds.width, containerWidth: availableSize.width, minX: titleMinX, maxX: silentFrame.minX - 8.0), y: titleView.frame.minY)
+                    transition.setFrame(view: titleView, frame: CGRect(origin: titleOrigin, size: titleView.bounds.size))
+                }
+                if let silentView = self.silent.view {
+                    if silentView.superview == nil {
+                        self.addSubview(silentView)
+                    }
+                    transition.setFrame(view: silentView, frame: silentFrame)
+                }
+            default:
+                break
+            }
+            
             return contentSize
         }
     }
@@ -806,6 +969,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
     let currentRepeatPeriod: Int32?
     let suggestedTime: Int32?
     let minimalTime: Int32?
+    let silentPosting: Bool
     
     init(
         context: AccountContext,
@@ -813,7 +977,8 @@ private final class ChatScheduleTimeScreenComponent: Component {
         currentTime: Int32?,
         currentRepeatPeriod: Int32?,
         suggestedTime: Int32?,
-        minimalTime: Int32?
+        minimalTime: Int32?,
+        silentPosting: Bool
     ) {
         self.context = context
         self.mode = mode
@@ -821,6 +986,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
         self.currentRepeatPeriod = currentRepeatPeriod
         self.suggestedTime = suggestedTime
         self.minimalTime = minimalTime
+        self.silentPosting = silentPosting
     }
     
     static func ==(lhs: ChatScheduleTimeScreenComponent, rhs: ChatScheduleTimeScreenComponent) -> Bool {
@@ -837,6 +1003,9 @@ private final class ChatScheduleTimeScreenComponent: Component {
             return false
         }
         if lhs.minimalTime != rhs.minimalTime {
+            return false
+        }
+        if lhs.silentPosting != rhs.silentPosting {
             return false
         }
         return true
@@ -869,7 +1038,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
                 metrics: environment.metrics,
                 deviceMetrics: environment.deviceMetrics,
                 isDisplaying: environment.isVisible,
-                isCentered: environment.metrics.widthClass == .regular,
+                isCentered: environment.presentsFloatingPanels,
                 hasInputHeight: !environment.inputHeight.isZero,
                 regularMetricsSize: CGSize(width: 430.0, height: 900.0),
                 dismiss: { [weak self] _ in
@@ -893,6 +1062,8 @@ private final class ChatScheduleTimeScreenComponent: Component {
                         currentRepeatPeriod: component.currentRepeatPeriod,
                         suggestedTime: component.suggestedTime,
                         minimalTime: component.minimalTime,
+                        silentPosting: component.silentPosting,
+                        screenSize: availableSize,
                         externalState: self.contentExternalState,
                         dismiss: { [weak self] in
                             guard let self else {
@@ -934,11 +1105,14 @@ private final class ChatScheduleTimeScreenComponent: Component {
                     deviceMetrics: environment.deviceMetrics,
                     intrinsicInsets: UIEdgeInsets(top: 0.0, left: 0.0, bottom: bottomInset, right: 0.0),
                     safeInsets: UIEdgeInsets(top: 0.0, left: max(sideInset, environment.safeInsets.left), bottom: 0.0, right: max(sideInset, environment.safeInsets.right)),
+                    reservedCorners: environment.reservedCorners,
+                    division: nil,
                     additionalInsets: .zero,
-                    statusBarHeight: environment.statusBarHeight,
+                    statusBarHeight: environment.fullStatusBarHeight,
                     inputHeight: nil,
                     inputHeightIsInteractivellyChanging: false,
-                    inVoiceOver: false
+                    inVoiceOver: false,
+                    presentedInFormSheet: false
                 )
                 controller.presentationContext.containerLayoutUpdated(layout, transition: transition.containedViewLayoutTransition)
             }
@@ -958,7 +1132,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
 
 public class ChatScheduleTimeScreen: ViewControllerComponentContainer {
     public enum Mode: Equatable {
-        case scheduledMessages(sendWhenOnlineAvailable: Bool)
+        case scheduledMessages(peerId: EnginePeer.Id, sendWhenOnlineAvailable: Bool)
         case reminders
         case format
         case poll
@@ -968,6 +1142,13 @@ public class ChatScheduleTimeScreen: ViewControllerComponentContainer {
     public struct Result {
         public let time: Int32
         public let repeatPeriod: Int32?
+        public let silentPosting: Bool
+        
+        public init(time: Int32, repeatPeriod: Int32?, silentPosting: Bool = false) {
+            self.time = time
+            self.repeatPeriod = repeatPeriod
+            self.silentPosting = silentPosting
+        }
     }
     
     fileprivate let completion: (Result) -> Void
@@ -979,6 +1160,7 @@ public class ChatScheduleTimeScreen: ViewControllerComponentContainer {
         currentRepeatPeriod: Int32? = nil,
         suggestedTime: Int32? = nil,
         minimalTime: Int32? = nil,
+        silentPosting: Bool = false,
         isDark: Bool,
         completion: @escaping (Result) -> Void
     ) {
@@ -990,7 +1172,8 @@ public class ChatScheduleTimeScreen: ViewControllerComponentContainer {
             currentTime: currentTime,
             currentRepeatPeriod: currentRepeatPeriod,
             suggestedTime: suggestedTime,
-            minimalTime: minimalTime
+            minimalTime: minimalTime,
+            silentPosting: silentPosting
         ), navigationBarAppearance: .none, theme: isDark ? .dark : .default)
         
         self.statusBar.statusBarStyle = .Ignore
@@ -1145,17 +1328,20 @@ private final class ButtonContentComponent: Component {
 
 private final class MenuComponent: Component {
     let theme: PresentationTheme
+    let strings: PresentationStrings
     let sourceFrame: CGRect
     let component: AnyComponent<Empty>
     let dismiss: () -> Void
 
     init(
         theme: PresentationTheme,
+        strings: PresentationStrings,
         sourceFrame: CGRect,
         component: AnyComponent<Empty>,
         dismiss: @escaping () -> Void
     ) {
         self.theme = theme
+        self.strings = strings
         self.sourceFrame = sourceFrame
         self.component = component
         self.dismiss = dismiss
@@ -1163,6 +1349,9 @@ private final class MenuComponent: Component {
 
     public static func ==(lhs: MenuComponent, rhs: MenuComponent) -> Bool {
         if lhs.theme !== rhs.theme {
+            return false
+        }
+        if lhs.strings !== rhs.strings {
             return false
         }
         if lhs.sourceFrame != rhs.sourceFrame {
@@ -1214,12 +1403,19 @@ private final class MenuComponent: Component {
             transition.animatePosition(view: self.backgroundView, from: component.sourceFrame.center, to: self.backgroundView.center)
             transition.animateScale(view: self.backgroundView, from: 0.2, to: 1.0)
             self.containerView.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.1)
+            
+            UIAccessibility.post(notification: .screenChanged, argument: self.componentView?.view)
         }
         
         public func animateOut(completion: (() -> Void)? = nil) {
             guard let component = self.component else {
                 return
             }
+            
+            // The menu leaves VoiceOver at once, while it animates out.
+            self.accessibilityViewIsModal = false
+            self.accessibilityElementsHidden = true
+            UIAccessibility.post(notification: .layoutChanged, argument: nil)
             
             let transition = ComponentTransition.spring(duration: 0.3)
             transition.setPosition(view: self.backgroundView, position: component.sourceFrame.center)
@@ -1270,6 +1466,9 @@ private final class MenuComponent: Component {
             self.containerView.update(size: availableSize, isDark: component.theme.overallDarkAppearance, transition: transition)
             
             self.buttonView.frame = CGRect(origin: .zero, size: availableSize)
+            // The backdrop dismisses the menu; while shown, the menu is all VoiceOver reaches of the sheet.
+            self.buttonView.accessibilityLabel = component.strings.VoiceOver_DismissContextMenu
+            self.accessibilityViewIsModal = true
             
             return availableSize
         }
@@ -1416,6 +1615,8 @@ private final class MenuButtonComponent: Component {
                 self.addSubview(self.button)
             }
             self.button.frame = CGRect(origin: .zero, size: size)
+            self.button.accessibilityLabel = component.text
+            self.button.accessibilityTraits = component.isSelected ? [.button, .selected] : .button
             
             return size
         }

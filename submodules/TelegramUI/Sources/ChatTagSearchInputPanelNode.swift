@@ -3,7 +3,6 @@ import UIKit
 import AsyncDisplayKit
 import Display
 import TelegramCore
-import Postbox
 import SwiftSignalKit
 import TelegramNotices
 import TelegramPresentationData
@@ -32,9 +31,10 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
         var isSecondary: Bool
         var interfaceState: ChatPresentationInterfaceState
         var metrics: LayoutMetrics
+        var deviceMetrics: DeviceMetrics
         var isMediaInputExpanded: Bool
 
-        init(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, bottomInset: CGFloat, additionalSideInsets: UIEdgeInsets, maxHeight: CGFloat, maxOverlayHeight: CGFloat, isSecondary: Bool, interfaceState: ChatPresentationInterfaceState, metrics: LayoutMetrics, isMediaInputExpanded: Bool) {
+        init(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, bottomInset: CGFloat, additionalSideInsets: UIEdgeInsets, maxHeight: CGFloat, maxOverlayHeight: CGFloat, isSecondary: Bool, interfaceState: ChatPresentationInterfaceState, metrics: LayoutMetrics, deviceMetrics: DeviceMetrics, isMediaInputExpanded: Bool) {
             self.width = width
             self.leftInset = leftInset
             self.rightInset = rightInset
@@ -45,6 +45,7 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
             self.isSecondary = isSecondary
             self.interfaceState = interfaceState
             self.metrics = metrics
+            self.deviceMetrics = deviceMetrics
             self.isMediaInputExpanded = isMediaInputExpanded
         }
     }
@@ -73,7 +74,7 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
     
     private var currentLayout: Layout?
     
-    private var tagMessageCount: (tag: MemoryBuffer, count: Int?, disposable: Disposable?)?
+    private var tagMessageCount: (tag: EngineMemoryBuffer, count: Int?, disposable: Disposable?)?
     
     private var totalMessageCount: Int?
     private var totalMessageCountDisposable: Disposable?
@@ -110,16 +111,15 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
         self.totalMessageCountDisposable?.dispose()
     }
     
-    override func updateLayout(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, bottomInset: CGFloat, additionalSideInsets: UIEdgeInsets, maxHeight: CGFloat, maxOverlayHeight: CGFloat, isSecondary: Bool, transition: ContainedViewLayoutTransition, interfaceState: ChatPresentationInterfaceState, metrics: LayoutMetrics, isMediaInputExpanded: Bool) -> CGFloat {
+    override func updateLayout(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, bottomInset: CGFloat, additionalSideInsets: UIEdgeInsets, maxHeight: CGFloat, maxOverlayHeight: CGFloat, isSecondary: Bool, transition: ContainedViewLayoutTransition, interfaceState: ChatPresentationInterfaceState, metrics: LayoutMetrics, deviceMetrics: DeviceMetrics, isMediaInputExpanded: Bool) -> CGFloat {
         var leftInset = leftInset + 8.0
         var rightInset = rightInset + 8.0
         
-        if bottomInset <= 32.0 {
-            leftInset += 18.0
-            rightInset += 18.0
-        }
+        let compactBottomSideInset = self.compactBottomSideInset(bottomInset: bottomInset, deviceMetrics: deviceMetrics)
+        leftInset += compactBottomSideInset
+        rightInset += compactBottomSideInset
         
-        let params = Params(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, additionalSideInsets: additionalSideInsets, maxHeight: maxHeight, maxOverlayHeight: maxOverlayHeight, isSecondary: isSecondary, interfaceState: interfaceState, metrics: metrics, isMediaInputExpanded: isMediaInputExpanded)
+        let params = Params(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, additionalSideInsets: additionalSideInsets, maxHeight: maxHeight, maxOverlayHeight: maxOverlayHeight, isSecondary: isSecondary, interfaceState: interfaceState, metrics: metrics, deviceMetrics: deviceMetrics, isMediaInputExpanded: isMediaInputExpanded)
         if let currentLayout = self.currentLayout, currentLayout.params == params {
             return currentLayout.height
         }
@@ -130,7 +130,7 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
         return height
     }
     
-    func prepareSwitchToFilter(tag: MemoryBuffer, count: Int) {
+    func prepareSwitchToFilter(tag: EngineMemoryBuffer, count: Int) {
         self.tagMessageCount?.disposable?.dispose()
         self.tagMessageCount = (tag, count, nil)
     }
@@ -235,7 +235,7 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
             )]
         } else if let results = params.interfaceState.search?.resultsState {
             let displayTotalCount = results.completed ? results.messageIndices.count : Int(results.totalCount)
-            if let currentId = results.currentId, let index = results.messageIndices.firstIndex(where: { $0.id == currentId }) {
+            if let position = chatSearchResultsPosition(messageIndices: results.messageIndices, currentId: results.currentId) {
                 canChangeListMode = true
                 
                 if self.alwaysShowTotalMessagesCount {
@@ -255,13 +255,11 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
                         1: .text(params.interfaceState.strings.Chat_BottomSearchPanel_MessageCount(Int32(displayTotalCount)))
                     ])
                 } else {
-                    let adjustedIndex = results.messageIndices.count - 1 - index
-                    
                     resultsTextString = AnimatedTextComponent.extractAnimatedTextString(string: params.interfaceState.strings.Items_NOfM(
                         ".",
                         "."
                     ), id: "position", mapping: [
-                        0: .number(adjustedIndex + 1, minDigits: 1),
+                        0: .number(position, minDigits: 1),
                         1: .number(displayTotalCount, minDigits: 1)
                     ])
                 }

@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import TelegramCore
 import TelegramUIPreferences
-import Postbox
 
 private let defaultDarkTintedAccentColor = UIColor(rgb: 0x2ea6ff)
 public let defaultDarkTintedPresentationTheme = makeDefaultDarkTintedPresentationTheme(preview: false)
@@ -124,9 +123,9 @@ public func customizeDefaultDarkTintedPresentationTheme(theme: PresentationTheme
             tabBar: rootController.tabBar.withUpdated(
                 backgroundColor: mainBackgroundColor?.withAlphaComponent(0.9),
                 separatorColor: mainSeparatorColor,
-                iconColor: mainForegroundColor,
+                iconColor: UIColor(rgb: 0xffffff),
                 selectedIconColor: accentColor,
-                textColor: mainForegroundColor,
+                textColor: UIColor(rgb: 0xffffff),
                 selectedTextColor: accentColor
             ),
             navigationBar: rootController.navigationBar.withUpdated(
@@ -361,16 +360,25 @@ public func customizeDefaultDarkTintedPresentationTheme(theme: PresentationTheme
                 textSelectionKnobColor: accentColor
             ),
             outgoing: chat.message.outgoing.withUpdated(
+                // Reaction pills follow the outgoing text colour, black on a light bubble (the base theme's are white).
                 bubble: chat.message.outgoing.bubble.withUpdated(
                     withWallpaper: chat.message.outgoing.bubble.withWallpaper.withUpdated(
                         fill: outgoingBubbleFillColors,
                         highlightedFill: highlightedOutgoingBubbleColor,
-                        stroke: .clear
+                        stroke: .clear,
+                        reactionInactiveBackground: outgoingPrimaryTextColor?.withAlphaComponent(0.1),
+                        reactionInactiveForeground: outgoingPrimaryTextColor,
+                        reactionActiveBackground: outgoingPrimaryTextColor,
+                        reactionActiveForeground: outgoingPrimaryTextColor.map { _ in UIColor.clear }
                     ),
                     withoutWallpaper: chat.message.outgoing.bubble.withoutWallpaper.withUpdated(
                         fill: outgoingBubbleFillColors,
                         highlightedFill: highlightedOutgoingBubbleColor,
-                        stroke: .clear
+                        stroke: .clear,
+                        reactionInactiveBackground: outgoingPrimaryTextColor?.withAlphaComponent(0.1),
+                        reactionInactiveForeground: outgoingPrimaryTextColor,
+                        reactionActiveBackground: outgoingPrimaryTextColor,
+                        reactionActiveForeground: outgoingPrimaryTextColor.map { _ in UIColor.clear }
                     )
                 ),
                 primaryTextColor: outgoingPrimaryTextColor,
@@ -548,9 +556,9 @@ public func makeDefaultDarkTintedPresentationTheme(extendingThemeReference: Pres
     let rootTabBar = PresentationThemeRootTabBar(
         backgroundColor: mainBackgroundColor,
         separatorColor: mainSeparatorColor,
-        iconColor: mainForegroundColor,
+        iconColor: UIColor(rgb: 0xffffff),
         selectedIconColor: accentColor,
-        textColor: mainForegroundColor,
+        textColor: UIColor(rgb: 0xffffff),
         selectedTextColor: accentColor,
         badgeBackgroundColor: UIColor(rgb: 0xef5b5b),
         badgeStrokeColor: UIColor(rgb: 0xef5b5b),

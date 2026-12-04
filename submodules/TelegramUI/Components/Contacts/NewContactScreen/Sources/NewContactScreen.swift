@@ -3,7 +3,6 @@ import UIKit
 import Display
 import AccountContext
 import TelegramCore
-import Postbox
 import SwiftSignalKit
 import TelegramPresentationData
 import ComponentFlow
@@ -131,6 +130,19 @@ final class NewContactScreenComponent: Component {
             self.resolvedPeerDisposable.dispose()
         }
         
+        /// The header reads Close, title, Done before the form; by frame the buttons (higher) would read before the title.
+        override var accessibilityElements: [Any]? {
+            get {
+                let header: [UIView] = [self.cancelButton.view, self.title.view, self.doneButton.view].compactMap { $0 }.filter { $0.superview === self }
+                var elements: [Any] = header
+                for subview in self.subviews where !header.contains(subview) && subview !== self.edgeEffectView {
+                    elements.append(subview)
+                }
+                return elements
+            } set(value) {
+            }
+        }
+        
         func scrollToTop() {
             self.scrollView.setContentOffset(CGPoint(), animated: true)
         }
@@ -252,7 +264,7 @@ final class NewContactScreenComponent: Component {
             let themeUpdated = self.environment?.theme !== environment.theme
             self.environment = environment
             
-            let theme = environment.theme
+            let theme = environment.theme.withModalBlocksBackground()
             let strings = environment.strings
             
             var initialCountryCode: Int32?
@@ -298,7 +310,11 @@ final class NewContactScreenComponent: Component {
             
             let topInset: CGFloat = 24.0
             let bottomInset: CGFloat = 8.0
+            // iPhone Duo: one side's safe inset is the side strip; the right margin is its own and centered
+            // content is centered in the band between the insets. With equal insets these are the old values.
             let sideInset: CGFloat = 16.0 + environment.safeInsets.left
+            let rightSideInset: CGFloat = 16.0 + environment.safeInsets.right
+            let bandCenterX: CGFloat = environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right) / 2.0
             let sectionSpacing: CGFloat = 24.0
             
             let footerAttributes = MarkdownAttributes(
@@ -332,6 +348,7 @@ final class NewContactScreenComponent: Component {
                     initialText: component.initialData.firstName ?? "",
                     resetText: nil,
                     placeholder: strings.UserInfo_FirstNamePlaceholder,
+                    clearButtonAccessibilityLabel: strings.WebSearch_RecentSectionClear,
                     autocapitalizationType: .sentences,
                     autocorrectionType: .default,
                     returnKeyType: .next,
@@ -353,6 +370,7 @@ final class NewContactScreenComponent: Component {
                     initialText: component.initialData.lastName ?? "",
                     resetText: nil,
                     placeholder: strings.UserInfo_LastNamePlaceholder,
+                    clearButtonAccessibilityLabel: strings.WebSearch_RecentSectionClear,
                     autocapitalizationType: .sentences,
                     autocorrectionType: .default,
                     returnKeyType: .next,
@@ -379,7 +397,7 @@ final class NewContactScreenComponent: Component {
                     items: nameSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let nameSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: nameSectionSize)
             if let nameSectionView = self.nameSection.view as? ListSectionComponent.View {
@@ -539,7 +557,7 @@ final class NewContactScreenComponent: Component {
                                 }
                             }
                         ),
-                        params: ListViewItemLayoutParams(width: availableSize.width - sideInset * 2.0, leftInset: 0.0, rightInset: 0.0, availableHeight: 10000.0, isStandalone: true),
+                        params: ListViewItemLayoutParams(width: availableSize.width - sideInset - rightSideInset, leftInset: 0.0, rightInset: 0.0, availableHeight: 10000.0, isStandalone: true),
                         tag: self.phoneTag
                     )
                 )))
@@ -583,11 +601,12 @@ final class NewContactScreenComponent: Component {
                                 return
                             }
                             if case let .peer(peer, _) = self.resolvedPeer {
-                                if let infoController = component.context.sharedContext.makePeerInfoController(context: component.context, updatedPresentationData: nil, peer: peer._asPeer(), mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
-                                    if let navigationController = component.context.sharedContext.mainWindow?.viewController as? NavigationController {
+                                let context = component.context
+                                context.sharedContext.pushPeerInfoController(context: context, peer: peer, source: self.environment?.controller(), push: { infoController in
+                                    if let navigationController = context.sharedContext.mainWindow?.viewController as? NavigationController {
                                         navigationController.pushViewController(infoController)
                                     }
-                                }
+                                })
                             } else {
                                 self.sendInvite()
                             }
@@ -606,7 +625,7 @@ final class NewContactScreenComponent: Component {
                     items: phoneSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let phoneSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: phoneSectionSize)
             if let phoneSectionView = self.phoneSection.view as? ListSectionComponent.View {
@@ -685,7 +704,7 @@ final class NewContactScreenComponent: Component {
                     items: optionsSectionItems
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
             )
             let optionsSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: optionsSectionSize)
             if let optionsSectionView = self.optionsSection.view {
@@ -716,7 +735,6 @@ final class NewContactScreenComponent: Component {
                             ListComposePollOptionComponent(
                                 externalState: nil,
                                 context: component.context,
-                                style: .glass,
                                 theme: theme,
                                 strings: strings,
                                 placeholder: NSAttributedString(string: strings.AddContact_NotePlaceholder, font: Font.regular(17.0), textColor: theme.list.itemPlaceholderTextColor),
@@ -746,7 +764,7 @@ final class NewContactScreenComponent: Component {
                         items: noteSectionItems
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
                 )
                 let noteSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: noteSectionSize)
                 if let noteSectionView = self.noteSection.view {
@@ -809,7 +827,7 @@ final class NewContactScreenComponent: Component {
                         items: qrSectionItems
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
                 )
                 let qrSectionFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: qrSectionSize)
                 if let qrSectionView = self.qrSection.view {
@@ -863,7 +881,7 @@ final class NewContactScreenComponent: Component {
             let edgeEffectHeight: CGFloat = 66.0
             let edgeEffectFrame = CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: CGSize(width: availableSize.width, height: edgeEffectHeight))
             transition.setFrame(view: self.edgeEffectView, frame: edgeEffectFrame)
-            self.edgeEffectView.update(content: environment.theme.list.blocksBackgroundColor, alpha: 1.0, rect: edgeEffectFrame, edge: .top, edgeSize: edgeEffectFrame.height, transition: transition)
+            self.edgeEffectView.update(content: theme.list.blocksBackgroundColor, alpha: 1.0, rect: edgeEffectFrame, edge: .top, edgeSize: edgeEffectFrame.height, transition: transition)
             
             let titleSize = self.title.update(
                 transition: transition,
@@ -881,12 +899,15 @@ final class NewContactScreenComponent: Component {
                 environment: {},
                 containerSize: CGSize(width: 200.0, height: 40.0)
             )
-            let titleFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - titleSize.width) / 2.0), y: floorToScreenPixels((environment.navigationHeight - titleSize.height) / 2.0) + 3.0), size: titleSize)
+            let titleFrame = CGRect(origin: CGPoint(x: floorToScreenPixels(bandCenterX - titleSize.width / 2.0), y: floorToScreenPixels((environment.navigationHeight - titleSize.height) / 2.0) + 3.0), size: titleSize)
             if let titleView = self.title.view {
                 if titleView.superview == nil {
                     self.addSubview(titleView)
                 }
                 transition.setFrame(view: titleView, frame: titleFrame)
+                titleView.isAccessibilityElement = true
+                titleView.accessibilityLabel = strings.AddContact_Title
+                titleView.accessibilityTraits = .header
             }
             
             let barButtonSize = CGSize(width: 44.0, height: 44.0)
@@ -908,12 +929,20 @@ final class NewContactScreenComponent: Component {
                             return
                         }
                         controller.dismiss()
-                    }
+                    },
+                    accessibility: ComponentAccessibility(label: strings.Common_Close)
                 )),
                 environment: {},
                 containerSize: barButtonSize
             )
-            let cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
+            // iPhone Duo: with a side strip the screen's own Close leaves the header row for the strip, centred where a
+            // standard bar's back or close goes.
+            let cancelButtonFrame: CGRect
+            if let sideColumnButtonFrame = environment.sideColumnNavigationButtonFrame {
+                cancelButtonFrame = CGRect(origin: CGPoint(x: floorToScreenPixels(sideColumnButtonFrame.midX - cancelButtonSize.width * 0.5), y: floorToScreenPixels(sideColumnButtonFrame.midY - cancelButtonSize.height * 0.5)), size: cancelButtonSize)
+            } else {
+                cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
+            }
             if let cancelButtonView = self.cancelButton.view {
                 if cancelButtonView.superview == nil {
                     self.addSubview(cancelButtonView)
@@ -943,7 +972,8 @@ final class NewContactScreenComponent: Component {
                             controller.complete(result: input)
                         }
                         controller.dismiss()
-                    }
+                    },
+                    accessibility: ComponentAccessibility(label: strings.Common_Done)
                 )),
                 environment: {},
                 containerSize: barButtonSize
@@ -980,23 +1010,29 @@ public class NewContactScreen: ViewControllerComponentContainer {
         fileprivate let lastName: String?
         fileprivate let phoneNumber: String?
         fileprivate let shareViaException: Bool
+        /// A contact card the new contact starts from (a shared vCard): saving to the phone keeps its other fields
+        /// (emails, addresses, links, birthday, organization) under the edited name and number.
+        fileprivate let contactData: DeviceContactExtendedData?
         
         fileprivate init(
             peer: EnginePeer?,
             firstName: String?,
             lastName: String?,
             phoneNumber: String?,
-            shareViaException: Bool
+            shareViaException: Bool,
+            contactData: DeviceContactExtendedData?
         ) {
             self.peer = peer
             self.firstName = firstName
             self.lastName = lastName
             self.phoneNumber = phoneNumber
             self.shareViaException = shareViaException
+            self.contactData = contactData
         }
     }
     
     private let context: AccountContext
+    private let initialData: InitialData
     fileprivate let completion: (EnginePeer?, DeviceContactStableId?, DeviceContactExtendedData?) -> Void
     private var isDismissed: Bool = false
             
@@ -1006,6 +1042,7 @@ public class NewContactScreen: ViewControllerComponentContainer {
         completion: @escaping (EnginePeer?, DeviceContactStableId?, DeviceContactExtendedData?) -> Void
     ) {
         self.context = context
+        self.initialData = initialData
         self.completion = completion
         
         let countriesConfiguration = context.currentCountriesConfiguration.with { $0 }
@@ -1039,7 +1076,8 @@ public class NewContactScreen: ViewControllerComponentContainer {
         firstName: String? = nil,
         lastName: String? = nil,
         phoneNumber: String? = nil,
-        shareViaException: Bool = false
+        shareViaException: Bool = false,
+        contactData: DeviceContactExtendedData? = nil
     ) -> InitialData {
         if case let .user(user) = peer {
             return InitialData(
@@ -1047,7 +1085,8 @@ public class NewContactScreen: ViewControllerComponentContainer {
                 firstName: firstName ?? user.firstName,
                 lastName: lastName ?? user.lastName,
                 phoneNumber: user.phone ?? phoneNumber,
-                shareViaException: shareViaException
+                shareViaException: shareViaException,
+                contactData: contactData
             )
         } else {
             return InitialData(
@@ -1055,7 +1094,8 @@ public class NewContactScreen: ViewControllerComponentContainer {
                 firstName: firstName,
                 lastName: lastName,
                 phoneNumber: phoneNumber,
-                shareViaException: false
+                shareViaException: false,
+                contactData: contactData
             )
         }
     }
@@ -1087,7 +1127,8 @@ public class NewContactScreen: ViewControllerComponentContainer {
         }
         
         if result.syncContactToPhone, let contactDataManager = self.context.sharedContext.contactDataManager {
-            var urls: [DeviceContactUrlData] = []
+            let baseContactData = self.initialData.contactData
+            var urls: [DeviceContactUrlData] = baseContactData?.urls ?? []
             if let peer = result.peer {
                 let appProfile = DeviceContactUrlData(appProfile: peer.id)
                 var found = false
@@ -1102,9 +1143,19 @@ public class NewContactScreen: ViewControllerComponentContainer {
                 }
             }
             
-            var phoneNumbers: [DeviceContactPhoneNumberData] = []
+            // The card's numbers stay; the edited number leads, replacing the one it was edited from.
+            var phoneNumbers: [DeviceContactPhoneNumberData] = baseContactData?.basicData.phoneNumbers ?? []
             if !result.phoneNumber.isEmpty {
-                phoneNumbers.append(DeviceContactPhoneNumberData(label: defaultContactLabel, value: result.phoneNumber))
+                let editedNumber = formatPhoneNumber(result.phoneNumber)
+                if let initialNumber = self.initialData.phoneNumber, formatPhoneNumber(initialNumber) != editedNumber {
+                    phoneNumbers.removeAll(where: { formatPhoneNumber($0.value) == formatPhoneNumber(initialNumber) })
+                }
+                if let index = phoneNumbers.firstIndex(where: { formatPhoneNumber($0.value) == editedNumber }) {
+                    let existing = phoneNumbers.remove(at: index)
+                    phoneNumbers.insert(existing, at: 0)
+                } else {
+                    phoneNumbers.insert(DeviceContactPhoneNumberData(label: defaultContactLabel, value: result.phoneNumber), at: 0)
+                }
             }
             let composedContactData = DeviceContactExtendedData(
                 basicData: DeviceContactBasicData(
@@ -1112,19 +1163,19 @@ public class NewContactScreen: ViewControllerComponentContainer {
                     lastName: result.lastName,
                     phoneNumbers: phoneNumbers
                 ),
-                middleName: "",
-                prefix: "",
-                suffix: "",
-                organization: "",
-                jobTitle: "",
-                department: "",
-                emailAddresses: [],
+                middleName: baseContactData?.middleName ?? "",
+                prefix: baseContactData?.prefix ?? "",
+                suffix: baseContactData?.suffix ?? "",
+                organization: baseContactData?.organization ?? "",
+                jobTitle: baseContactData?.jobTitle ?? "",
+                department: baseContactData?.department ?? "",
+                emailAddresses: baseContactData?.emailAddresses ?? [],
                 urls: urls,
-                addresses: [],
-                birthdayDate: nil,
-                socialProfiles: [],
-                instantMessagingProfiles: [],
-                note: ""
+                addresses: baseContactData?.addresses ?? [],
+                birthdayDate: baseContactData?.birthdayDate,
+                socialProfiles: baseContactData?.socialProfiles ?? [],
+                instantMessagingProfiles: baseContactData?.instantMessagingProfiles ?? [],
+                note: baseContactData?.note ?? ""
             )
             let _ = (contactDataManager.createContactWithData(composedContactData)
             |> deliverOnMainQueue).start(next: { [weak self] contactIdAndData in

@@ -3,6 +3,24 @@ import Postbox
 
 public let anonymousSavedMessagesId: Int64 = 2666000
 
+public extension RestrictionRule {
+    // The server may join several platforms with a dash ("ios-android").
+    func appliesTo(platform: String, contentSettings: ContentSettings) -> Bool {
+        return self.platform.split(separator: "-").contains(where: { component in
+            let component = String(component)
+            return component == "all" || component == platform || contentSettings.addContentRestrictionReasons.contains(component)
+        })
+    }
+}
+
+extension Array where Element == RestrictionRule {
+    func containsSensitiveRule(platform: String, contentSettings: ContentSettings) -> Bool {
+        return self.contains(where: { rule in
+            return rule.reason == "sensitive" && rule.appliesTo(platform: platform, contentSettings: contentSettings)
+        })
+    }
+}
+
 public extension Peer {
     var debugDisplayTitle: String {
         switch self {
@@ -12,6 +30,8 @@ public extension Peer {
             return group.title
         case let channel as TelegramChannel:
             return channel.title
+        case let community as TelegramCommunity:
+            return community.title
         default:
             return ""
         }
@@ -33,7 +53,7 @@ public extension Peer {
                 if rule.reason == "sensitive" {
                     continue
                 }
-                if rule.platform == "all" || rule.platform == platform || contentSettings.addContentRestrictionReasons.contains(rule.platform) {
+                if rule.appliesTo(platform: platform, contentSettings: contentSettings) {
                     if !contentSettings.ignoreContentRestrictionReasons.contains(rule.reason) {
                         return rule.text
                     }
@@ -53,6 +73,8 @@ public extension Peer {
             return nil
         case let channel as TelegramChannel:
             return channel.usernames.first(where: { $0.isActive }).map { $0.username } ?? channel.username
+        case _ as TelegramCommunity:
+            return nil
         default:
             return nil
         }
@@ -66,6 +88,8 @@ public extension Peer {
             return []
         case let channel as TelegramChannel:
             return channel.usernames
+        case _ as TelegramCommunity:
+            return []
         default:
             return []
         }
@@ -79,6 +103,8 @@ public extension Peer {
             return nil
         case let channel as TelegramChannel:
             return channel.usernames.first(where: { $0.flags.contains(.isEditable) }).map { $0.username } ?? channel.username
+        case _ as TelegramCommunity:
+            return nil
         default:
             return nil
         }
@@ -119,6 +145,14 @@ public extension Peer {
             } else {
                 return []
             }
+        case let community as TelegramCommunity:
+            if community.title.startIndex != community.title.endIndex {
+                return [
+                    String(community.title[..<community.title.index(after: community.title.startIndex)].uppercased()),
+                ]
+            } else {
+                return []
+            }
         default:
             return []
         }
@@ -131,6 +165,8 @@ public extension Peer {
             return group.photo
         } else if let channel = self as? TelegramChannel {
             return channel.photo
+        } else if let community = self as? TelegramCommunity {
+            return community.photo
         }
         return []
     }
@@ -244,7 +280,7 @@ public extension Peer {
         }
     }
     
-    func hasSensitiveContent(platform: String) -> Bool {
+    func hasSensitiveContent(platform: String, contentSettings: ContentSettings) -> Bool {
         var restrictionInfo: PeerAccessRestrictionInfo?
         switch self {
         case let user as TelegramUser:
@@ -255,10 +291,8 @@ public extension Peer {
             break
         }
         
-        if let restrictionInfo, let rule = restrictionInfo.rules.first(where: { $0.reason == "sensitive" }) {
-            if rule.platform == "all" || rule.platform == platform {
-                return true
-            }
+        if let restrictionInfo {
+            return restrictionInfo.rules.containsSensitiveRule(platform: platform, contentSettings: contentSettings)
         }
         return false
     }
@@ -478,19 +512,11 @@ public func peerViewMainPeer(_ view: PeerView) -> Peer? {
     }
 }
 
-public func peerViewMonoforumMainPeer(_ view: PeerView) -> Peer? {
-    if let peer = peerViewMainPeer(view) {
-        if let channel = peer as? TelegramChannel, channel.flags.contains(.isMonoforum), let linkedMonoforumId = channel.linkedMonoforumId {
-            return view.peers[linkedMonoforumId]
-        } else {
-            return nil
-        }
-    } else {
-        return nil
-    }
-}
-
 public extension RenderedPeer {
+    convenience init(peer: EnginePeer) {
+        self.init(peer: peer._asPeer())
+    }
+
     convenience init(message: Message) {
         var peers = SimpleDictionary<PeerId, Peer>()
         let peerId = message.id.peerId

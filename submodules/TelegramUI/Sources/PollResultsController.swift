@@ -418,7 +418,8 @@ public func pollResultsController(context: AccountContext, messageId: EngineMess
     }
     
     var pushControllerImpl: ((ViewController) -> Void)?
-    
+    var getControllerImpl: (() -> ViewController?)?
+
     let actionsDisposable = DisposableSet()
     
     let resultsContext = context.engine.messages.pollResults(messageId: messageId, poll: poll)
@@ -430,7 +431,7 @@ public func pollResultsController(context: AccountContext, messageId: EngineMess
             state.expandedOptions.removeValue(forKey: optionId)
             return state
         }
-    }, expandOption: { optionId in
+    }, expandOption: { [resultsContext] optionId in
         let _ = (resultsContext.state
         |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { [weak resultsContext] state in
@@ -448,8 +449,10 @@ public func pollResultsController(context: AccountContext, messageId: EngineMess
         })
     }, openPeer: { peer in
         if let peer = peer.peers[peer.peerId] {
-            if let controller = context.sharedContext.makePeerInfoController(context: context, updatedPresentationData: nil, peer: peer._asPeer(), mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
-                pushControllerImpl?(controller)
+            Task { @MainActor in
+                context.sharedContext.pushPeerInfoController(context: context, peer: peer, source: getControllerImpl?(), push: { controller in
+                    pushControllerImpl?(controller)
+                })
             }
         }
     }, expandSolution: {
@@ -517,6 +520,9 @@ public func pollResultsController(context: AccountContext, messageId: EngineMess
     controller.navigationPresentation = .modal
     pushControllerImpl = { [weak controller] c in
         controller?.push(c)
+    }
+    getControllerImpl = { [weak controller] in
+        return controller
     }
     controller.acceptsFocusWhenInOverlay = true
     

@@ -1,7 +1,6 @@
 import Foundation
 import TelegramPresentationData
 import AccountContext
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import ContextUI
@@ -133,7 +132,7 @@ extension ChatControllerImpl {
             }
         } : nil
 
-        let shareController = self.context.sharedContext.makeShareController(context: self.context, params: ShareControllerParams(subject: .messages(messages), updatedPresentationData: self.updatedPresentationData, shareAsLink: true, actionCompleted: { [weak self] in
+        let shareController = self.context.sharedContext.makeShareScreen(context: self.context, params: ShareControllerParams(subject: .messages(messages), updatedPresentationData: self.updatedPresentationData, shareAsLink: true, actionCompleted: { [weak self] in
             guard let self else {
                 return
             }
@@ -221,6 +220,9 @@ extension ChatControllerImpl {
             })
         }, shareStory: shareStory, parentNavigationController: self.navigationController as? NavigationController))
         self.chatDisplayNode.dismissInput()
-        self.present(shareController, in: .window(.root), blockInteraction: true)
+        // A sheet covers the chat (reads.md §3): taking the focus, it ends the chat's reads until it closes.
+        shareController.acceptsFocusWhenInOverlay = true
+        self.shareSheetController = shareController
+        self.context.sharedContext.mainWindow?.present(shareController, on: .root, blockInteraction: true)
     }
 }

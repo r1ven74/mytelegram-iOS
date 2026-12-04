@@ -7,6 +7,7 @@ import TelegramPresentationData
 import ComponentFlow
 import AccountContext
 import UIKitRuntimeUtils
+import AlertComponent
 
 private let minimizedNavigationHeight: CGFloat = 56.0
 private let minimizedTopMargin: CGFloat = 3.0
@@ -100,7 +101,7 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
             
             self.containerNode = ASDisplayNode()
             self.containerNode.isUserInteractionEnabled = false
-            self.containerNode.cornerRadius = 10.0
+            self.containerNode.cornerRadius = 25.0
             
             self.headerNode = MinimizedHeaderNode(theme: NavigationControllerTheme(presentationTheme: theme), strings: strings)
             self.headerNode.layer.allowsGroupOpacity = true
@@ -115,7 +116,7 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
             super.init()
 
             self.clipsToBounds = true
-            self.cornerRadius = 10.0
+            self.cornerRadius = 25.0
             applySmoothRoundedCorners(self.layer)
             applySmoothRoundedCorners(self.containerNode.layer)
             
@@ -330,6 +331,7 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
     private var expandedTapGestureRecoginzer: UITapGestureRecognizer?
     
     private var currentTransition: Transition?
+    private var pendingAction: PendingAction?
     private var isApplyingTransition = false
     private var validLayout: ContainerViewLayout?
     
@@ -366,7 +368,13 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
         self.scrollView = ScrollViewImpl()
         self.scrollView.contentInsetAdjustmentBehavior = .never
         self.scrollView.alwaysBounceVertical = true
-        
+        if #available(iOS 26.0, *) {
+            // UIKit's automatic top edge effect samples what is behind the container (the screen under it) and blurs it
+            // at the scroll view's top: it showed as a blur over the chat's navigation bar while closing a minimized app
+            // slid the scroll view down. The container draws its own edges.
+            self.scrollView.topEdgeEffect.isHidden = true
+        }
+
         super.init()
         
         self.view.addSubview(self.bottomEdgeView)
@@ -446,6 +454,9 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
             return
         }
         if let result = self.scrollView.hitTest(gestureRecognizer.location(in: self.scrollView), with: nil), result === self.scrollView {
+            guard self.canStartMutatingTransition() else {
+                return
+            }
             self.collapse()
         }
     }
@@ -596,6 +607,62 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
         }
     }
     
+    private enum PendingAction: Equatable {
+        case maximize(itemId: AnyHashable)
+    }
+    
+    private func canStartMutatingTransition() -> Bool {
+        return self.currentTransition == nil && !self.isApplyingTransition
+    }
+    
+    private func performMaximize(for item: Item) {
+        guard let navigationController = self.navigationController else {
+            return
+        }
+        item.beforeMaximize(navigationController, { [weak self] in
+            self?.navigationController?.maximizeViewController(item.controller, animated: true)
+        })
+    }
+    
+    private func requestOrQueueMaximize(for item: Item) {
+        if self.canStartMutatingTransition() {
+            self.performMaximize(for: item)
+            return
+        }
+        if case let .dismiss(dismissingItemId)? = self.currentTransition, dismissingItemId != item.id {
+            self.pendingAction = .maximize(itemId: item.id)
+        }
+    }
+    
+    private func drainPendingAction() {
+        guard self.canStartMutatingTransition(), let pendingAction = self.pendingAction else {
+            return
+        }
+        self.pendingAction = nil
+        
+        switch pendingAction {
+        case let .maximize(itemId):
+            guard let item = self.items.first(where: { $0.id == itemId }) else {
+                return
+            }
+            self.performMaximize(for: item)
+        }
+    }
+    
+    private func completeTransition(
+        _ completedTransition: Transition,
+        completion: @escaping (Transition) -> Void,
+        cleanup: () -> Void = {}
+    ) {
+        self.isApplyingTransition = false
+        if self.currentTransition == completedTransition {
+            self.currentTransition = nil
+        }
+        cleanup()
+        completion(completedTransition)
+        self.drainPendingAction()
+    }
+    
     public func maximizeController(_ viewController: MinimizableController, animated: Bool, completion: @escaping (Bool) -> Void) {
         guard let item = self.items.first(where: { $0.controller === viewController }) else {
             completion(self.items.count == 0)
@@ -634,11 +701,7 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
         }
         
         if self.items.count == 1, let item = self.items.first {
-            if let navigationController = self.navigationController {
-                item.beforeMaximize(navigationController, { [weak self] in
-                    self?.navigationController?.maximizeViewController(item.controller, animated: true)
-                })
-            }
+            self.performMaximize(for: item)
         } else {
             let contentOffset = max(0.0, self.scrollView.contentSize.height - self.scrollView.bounds.height)
             self.scrollView.contentOffset = CGPoint(x: 0.0, y: contentOffset)
@@ -662,6 +725,9 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
             return
         }
         self.requestUpdate(transition: .immediate)
+        guard self.canStartMutatingTransition() else {
+            return
+        }
         
         let contentOffset = scrollView.contentOffset
         if scrollView.contentOffset.y < -64.0, let lastItemId = self.items.last?.id, let itemNode = self.itemNodes[lastItemId] {
@@ -680,29 +746,26 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
     }
     
     private func displayDismissConfirmation(completion: @escaping (Bool) -> Void) {
-        let actionSheet = ActionSheetController(presentationData: self.presentationData)
-        actionSheet.setItemGroups([
-            ActionSheetItemGroup(items: [
-                ActionSheetTextItem(title: self.presentationData.strings.WebApp_CloseConfirmation),
-                ActionSheetButtonItem(title: self.presentationData.strings.WebApp_CloseAnyway, color: .destructive, action: { [weak actionSheet] in
-                    actionSheet?.dismissAnimated()
+        let presentationData = self.presentationData
+        let alertController = AlertScreen(
+            text: presentationData.strings.WebApp_CloseConfirmation,
+            actions: [
+                .init(title: presentationData.strings.Common_Cancel, action: {
+                    completion(false)
+                }),
+                .init(title: presentationData.strings.WebApp_CloseAnyway, type: .defaultDestructive, action: {
                     completion(true)
                 })
-            ]),
-            ActionSheetItemGroup(items: [
-                ActionSheetButtonItem(title: self.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                    actionSheet?.dismissAnimated()
-                    completion(false)
-                })
-            ])
-        ])
-        actionSheet.dismissed = { cancelled in
+            ],
+            updatedPresentationData: (initial: presentationData, signal: .single(presentationData))
+        )
+        alertController.dismissed = { cancelled in
             guard cancelled else {
                 return
             }
             completion(false)
         }
-        self.navigationController?.presentOverlay(controller: actionSheet, inGlobal: false, blockInteraction: false)
+        self.navigationController?.presentOverlay(controller: alertController, inGlobal: false, blockInteraction: false)
     }
     
     private func requestUpdate(transition: ContainedViewLayoutTransition, completion: @escaping (Transition) -> Void = { _ in }) {
@@ -798,6 +861,9 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
                     return
                 }
                 if self.isExpanded {
+                    guard self.canStartMutatingTransition() else {
+                        return
+                    }
                     let proceed = { [weak self] in
                         guard let self else {
                             return
@@ -829,23 +895,18 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
                     }
                 } else {
                     if self.items.count > 1 {
-                        let actionSheet = ActionSheetController(presentationData: self.presentationData)
-                        actionSheet.setItemGroups([
-                            ActionSheetItemGroup(items: [
-                                ActionSheetTextItem(title: self.presentationData.strings.WebApp_Minimized_CloseAllTitle),
-                                ActionSheetButtonItem(title: self.presentationData.strings.WebApp_Minimized_CloseAll(Int32(self.items.count)), color: .destructive, action: { [weak self, weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
-                                    
+                        let presentationData = self.presentationData
+                        let alertController = AlertScreen(
+                            text: presentationData.strings.WebApp_Minimized_CloseAllTitle,
+                            actions: [
+                                .init(title: presentationData.strings.Common_Cancel),
+                                .init(title: presentationData.strings.WebApp_Minimized_CloseAll(Int32(self.items.count)), type: .defaultDestructive, action: { [weak self] in
                                     self?.navigationController?.dismissMinimizedControllers(animated: true)
                                 })
-                            ]),
-                            ActionSheetItemGroup(items: [
-                                ActionSheetButtonItem(title: self.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
-                                })
-                            ])
-                        ])
-                        self.navigationController?.presentOverlay(controller: actionSheet, inGlobal: false, blockInteraction: false)
+                            ],
+                            updatedPresentationData: (initial: presentationData, signal: .single(presentationData))
+                        )
+                        self.navigationController?.presentOverlay(controller: alertController, inGlobal: false, blockInteraction: false)
                     } else if let item = self.items.first {
                         if !item.controller.shouldDismissImmediately() {
                             self.displayDismissConfirmation(completion: { [weak self] commit in
@@ -864,13 +925,7 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
                     return
                 }
                 if self.isExpanded, let itemNode {
-                    if let navigationController = self.navigationController {
-                        itemNode.item.beforeMaximize(navigationController, { [weak self, weak itemNode] in
-                            if let item = itemNode?.item {
-                                self?.navigationController?.maximizeViewController(item.controller, animated: true)
-                            }
-                        })
-                    }
+                    self.requestOrQueueMaximize(for: itemNode.item)
                 } else {
                     self.expand()
                 }
@@ -1032,11 +1087,7 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
                 }
                 
                 transition.animatePosition(node: itemNode, from: CGPoint(x: layout.size.width / 2.0, y: layout.size.height / 2.0 + initialOffset), completion: { _ in
-                    self.isApplyingTransition = false
-                    if self.currentTransition == currentTransition {
-                        self.currentTransition = nil
-                    }
-                    completion(currentTransition)
+                    self.completeTransition(currentTransition, completion: completion)
                 })
             case let .maximize(itemId):
                 let transition = ContainedViewLayoutTransition.animated(duration: 0.4, curve: .spring)
@@ -1075,31 +1126,26 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
                 }
                 
                 transition.updatePosition(node: itemNode, position: CGPoint(x: layout.size.width / 2.0, y: layout.size.height / 2.0 + maximizeTopInset + self.scrollView.contentOffset.y), completion: { _ in
-                    self.isApplyingTransition = false
-                    if self.currentTransition == currentTransition {
-                        self.currentTransition = nil
-                    }
-                                        
-                    completion(currentTransition)
-                    
-                    if let _ = itemNode.snapshotView {
-                        let snapshotContainerView = itemNode.snapshotContainerView
-                        snapshotContainerView.isUserInteractionEnabled = true
-                        snapshotContainerView.layer.allowsGroupOpacity = true
-                        snapshotContainerView.center = CGPoint(x: itemNode.item.controller.displayNode.view.bounds.width / 2.0, y: snapshotContainerView.bounds.height / 2.0)
-                        itemNode.item.controller.displayNode.view.addSubview(snapshotContainerView)
-                        Queue.mainQueue().after(0.35, {
-                            snapshotContainerView.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.25, removeOnCompletion: false, completion: { _ in
-                                snapshotContainerView.removeFromSuperview()
+                    self.completeTransition(currentTransition, completion: completion, cleanup: {
+                        if let _ = itemNode.snapshotView {
+                            let snapshotContainerView = itemNode.snapshotContainerView
+                            snapshotContainerView.isUserInteractionEnabled = true
+                            snapshotContainerView.layer.allowsGroupOpacity = true
+                            snapshotContainerView.center = CGPoint(x: itemNode.item.controller.displayNode.view.bounds.width / 2.0, y: snapshotContainerView.bounds.height / 2.0)
+                            itemNode.item.controller.displayNode.view.addSubview(snapshotContainerView)
+                            Queue.mainQueue().after(0.35, {
+                                snapshotContainerView.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.25, removeOnCompletion: false, completion: { _ in
+                                    snapshotContainerView.removeFromSuperview()
+                                })
                             })
-                        })
-                    }
-                    
-                    self.itemNodes[itemId] = nil
-                    itemNode.removeFromSupernode()
-                    dimView.removeFromSuperview()
-                    
-                    self.requestUpdate(transition: .immediate)
+                        }
+                        
+                        self.itemNodes[itemId] = nil
+                        itemNode.removeFromSupernode()
+                        dimView.removeFromSuperview()
+                        
+                        self.requestUpdate(transition: .immediate)
+                    })
                 })
             case let .dismiss(itemId):
                 let transition = ContainedViewLayoutTransition.animated(duration: 0.4, curve: .spring)
@@ -1129,18 +1175,15 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
                             }
                             
                             transition.updatePosition(node: itemNode, position: CGPoint(x: layout.size.width / 2.0, y: layout.size.height / 2.0 + topInset + self.scrollView.contentOffset.y), completion: { _ in
-                                self.isApplyingTransition = false
-                                if self.currentTransition == currentTransition {
-                                    self.currentTransition = nil
-                                }
-                                completion(currentTransition)
-                                self.itemNodes[itemId] = nil
-                                itemNode.removeFromSupernode()
-                                dimView.removeFromSuperview()
-                                
-                                self.navigationController?.maximizeViewController(itemNode.item.controller, animated: false)
-                                
-                                self.requestUpdate(transition: .immediate)
+                                self.completeTransition(currentTransition, completion: completion, cleanup: {
+                                    self.itemNodes[itemId] = nil
+                                    itemNode.removeFromSupernode()
+                                    dimView.removeFromSuperview()
+                                    
+                                    self.navigationController?.maximizeViewController(itemNode.item.controller, animated: false)
+                                    
+                                    self.requestUpdate(transition: .immediate)
+                                })
                             })
                         })
                     }
@@ -1148,18 +1191,14 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
                 } else {
                     let isLast = self.items.isEmpty
                     transition.updatePosition(node: dismissedItemNode, position: CGPoint(x: -layout.size.width, y: dismissedItemNode.position.y), completion: { _ in
-                        self.isApplyingTransition = false
-                        if self.currentTransition == currentTransition {
-                            self.currentTransition = nil
-                        }
-                        completion(currentTransition)
-                        
-                        self.itemNodes[itemId] = nil
-                        dismissedItemNode.removeFromSupernode()
-                        
-                        if isLast {
-                            self.didDismiss?(self)
-                        }
+                        self.completeTransition(currentTransition, completion: completion, cleanup: {
+                            self.itemNodes[itemId] = nil
+                            dismissedItemNode.removeFromSupernode()
+                            
+                            if isLast {
+                                self.didDismiss?(self)
+                            }
+                        })
                     })
                     if isLast {
                         let dismissOffset = collapsedHeight(layout: layout)
@@ -1169,20 +1208,12 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
             case .dismissAll:
                 let dismissOffset = collapsedHeight(layout: layout)
                 transition.updatePosition(layer: self.bottomEdgeView.layer, position: self.bottomEdgeView.layer.position.offsetBy(dx: 0.0, dy: dismissOffset), completion: { _ in
-                    self.isApplyingTransition = false
-                    if self.currentTransition == currentTransition {
-                        self.currentTransition = nil
-                    }
-                    completion(currentTransition)
+                    self.completeTransition(currentTransition, completion: completion)
                 })
                 transition.updatePosition(layer: self.scrollView.layer, position: self.scrollView.center.offsetBy(dx: 0.0, dy: dismissOffset))
             case .collapse:
                 transition.updateBounds(layer: self.scrollView.layer, bounds: CGRect(origin: .zero, size: self.scrollView.bounds.size), completion: { _ in
-                    self.isApplyingTransition = false
-                    if self.currentTransition == currentTransition {
-                        self.currentTransition = nil
-                    }
-                    completion(currentTransition)
+                    self.completeTransition(currentTransition, completion: completion)
                 })
             default:
                 break

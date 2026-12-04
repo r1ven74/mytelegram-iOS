@@ -309,22 +309,6 @@ public struct PresentationGroupCallSummaryState: Equatable {
     }
 }
 
-public struct PresentationGroupCallMemberState: Equatable {
-    public var ssrc: UInt32
-    public var muteState: GroupCallParticipantsContext.Participant.MuteState?
-    public var speaking: Bool
-    
-    public init(
-        ssrc: UInt32,
-        muteState: GroupCallParticipantsContext.Participant.MuteState?,
-        speaking: Bool
-    ) {
-        self.ssrc = ssrc
-        self.muteState = muteState
-        self.speaking = speaking
-    }
-}
-
 public enum PresentationGroupCallMuteAction: Equatable {
     case muted(isPushToTalkActive: Bool)
     case unmuted
@@ -498,6 +482,9 @@ public protocol PresentationGroupCall: AnyObject {
     var myAudioLevel: Signal<Float, NoError> { get }
     var myAudioLevelAndSpeaking: Signal<(Float, Bool), NoError> { get }
     var isMuted: Signal<Bool, NoError> { get }
+    /// Without it an unmute leaves the call muted and asks for microphone access, so a mic button must not show
+    /// push-to-talk as live.
+    var isMicrophoneAccessGranted: Bool { get }
     var isNoiseSuppressionEnabled: Signal<Bool, NoError> { get }
     
     var e2eEncryptionKeyHash: Signal<Data?, NoError> { get }

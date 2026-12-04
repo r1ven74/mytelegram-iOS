@@ -20,13 +20,9 @@ import LocationResources
 import RadialStatusNode
 import EmojiTextAttachmentView
 import TextFormat
+import ItemListUI
 
 public final class ListComposePollOptionComponent: Component {
-    public enum Style {
-        case glass
-        case legacy
-    }
-    
     public final class ResetText: Equatable {
         public let value: NSAttributedString
         
@@ -117,7 +113,6 @@ public final class ListComposePollOptionComponent: Component {
     
     public let externalState: TextFieldComponent.ExternalState?
     public let context: AccountContext
-    public let style: Style
     public let theme: PresentationTheme
     public let strings: PresentationStrings
     public let placeholder: NSAttributedString?
@@ -130,6 +125,7 @@ public final class ListComposePollOptionComponent: Component {
     public let canReorder: Bool
     public let canAdd: Bool
     public let attachment: Attachment?
+    public let formattingAvailable: Bool
     public let emptyLineHandling: TextFieldComponent.EmptyLineHandling
     public let returnKeyType: UIReturnKeyType
     public let returnKeyAction: (() -> Void)?
@@ -141,12 +137,12 @@ public final class ListComposePollOptionComponent: Component {
     public let attachAction: (() -> Void)?
     public let deleteAction: (() -> Void)?
     public let paste: ((TextFieldComponent.PasteData) -> Void)?
+    public let present: ((ViewController) -> Void)?
     public let tag: AnyObject?
     
     public init(
         externalState: TextFieldComponent.ExternalState?,
         context: AccountContext,
-        style: Style = .legacy,
         theme: PresentationTheme,
         strings: PresentationStrings,
         placeholder: NSAttributedString? = nil,
@@ -159,6 +155,7 @@ public final class ListComposePollOptionComponent: Component {
         canReorder: Bool = false,
         canAdd: Bool = false,
         attachment: Attachment? = nil,
+        formattingAvailable: Bool = false,
         emptyLineHandling: TextFieldComponent.EmptyLineHandling,
         returnKeyType: UIReturnKeyType = .next,
         returnKeyAction: (() -> Void)? = nil,
@@ -170,11 +167,11 @@ public final class ListComposePollOptionComponent: Component {
         attachAction: (() -> Void)? = nil,
         deleteAction: (() -> Void)? = nil,
         paste: ((TextFieldComponent.PasteData) -> Void)? = nil,
+        present: ((ViewController) -> Void)? = nil,
         tag: AnyObject? = nil
     ) {
         self.externalState = externalState
         self.context = context
-        self.style = style
         self.theme = theme
         self.strings = strings
         self.placeholder = placeholder
@@ -187,6 +184,7 @@ public final class ListComposePollOptionComponent: Component {
         self.canReorder = canReorder
         self.canAdd = canAdd
         self.attachment = attachment
+        self.formattingAvailable = formattingAvailable
         self.emptyLineHandling = emptyLineHandling
         self.returnKeyType = returnKeyType
         self.returnKeyAction = returnKeyAction
@@ -198,6 +196,7 @@ public final class ListComposePollOptionComponent: Component {
         self.attachAction = attachAction
         self.deleteAction = deleteAction
         self.paste = paste
+        self.present = present
         self.tag = tag
     }
     
@@ -206,9 +205,6 @@ public final class ListComposePollOptionComponent: Component {
             return false
         }
         if lhs.context !== rhs.context {
-            return false
-        }
-        if lhs.style != rhs.style {
             return false
         }
         if lhs.theme !== rhs.theme {
@@ -245,6 +241,9 @@ public final class ListComposePollOptionComponent: Component {
             return false
         }
         if lhs.attachment != rhs.attachment {
+            return false
+        }
+        if lhs.formattingAvailable != rhs.formattingAvailable {
             return false
         }
         if lhs.emptyLineHandling != rhs.emptyLineHandling {
@@ -355,115 +354,7 @@ public final class ListComposePollOptionComponent: Component {
         }
     }
     
-    private final class DeleteRevealView: UIView {
-        private let backgroundView: UIView
-        
-        private let _title: String
-        private let title = ComponentView<Empty>()
-        
-        private var revealOffset: CGFloat = 0.0
-                
-        var currentSize = CGSize()
-        
-        var tapped: (Bool) -> Void = { _ in }
-        
-        init(title: String, color: UIColor) {
-            self._title = title
-            
-            self.backgroundView = UIView()
-            self.backgroundView.backgroundColor = color
-            self.backgroundView.isUserInteractionEnabled = false
-                
-            super.init(frame: .zero)
-                        
-            self.clipsToBounds = true
-            
-            self.addSubview(self.backgroundView)
-            
-            let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.handleTap(_:)))
-            self.addGestureRecognizer(tapRecognizer)
-        }
-        
-        required public init?(coder: NSCoder) {
-            preconditionFailure()
-        }
-        
-        @objc private func handleTap(_ gestureRecignizer: UITapGestureRecognizer) {
-            let location = gestureRecignizer.location(in: self)
-            if self.backgroundView.frame.contains(location) {
-                self.tapped(true)
-            } else {
-                self.tapped(false)
-            }
-        }
-        
-        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-            if abs(self.revealOffset) < .ulpOfOne {
-                return false
-            }
-            return super.point(inside: point, with: event)
-        }
-        
-        func updateLayout(availableSize: CGSize, revealOffset: CGFloat, transition: ComponentTransition) -> CGSize {
-            let previousRevealOffset = self.revealOffset
-            self.revealOffset = revealOffset
-            
-            let titleSize = self.title.update(
-                transition: .immediate,
-                component: AnyComponent(
-                    MultilineTextComponent(
-                        text: .plain(
-                            NSAttributedString(
-                                string: self._title,
-                                font: Font.regular(17.0),
-                                textColor: .white
-                            )
-                        )
-                    )
-                ),
-                environment: {},
-                containerSize: availableSize
-            )
-            let size = CGSize(width: max(74.0, titleSize.width + 20.0), height: availableSize.height)
-            let previousRevealFactor = abs(previousRevealOffset) / size.width
-            let revealFactor = abs(revealOffset) / size.width
-            let backgroundWidth = size.width * max(1.0, abs(revealFactor))
-            
-            let previousIsExtended = previousRevealFactor >= 2.0
-            let isExtended = revealFactor >= 2.0
-            var titleTransition = transition
-            if isExtended != previousIsExtended {
-                titleTransition = .spring(duration: 0.3)
-            }
-                                                  
-            if let titleView = self.title.view {
-                if titleView.superview == nil {
-                    self.backgroundView.addSubview(titleView)
-                }
-                let titleFrame = CGRect(
-                    origin: CGPoint(
-                        x: revealFactor > 2.0 ? 10.0 : max(10.0, backgroundWidth - titleSize.width - 10.0),
-                        y: floor((size.height - titleSize.height) / 2.0)
-                    ),
-                    size: titleSize
-                )
-                
-                if titleTransition.animation.isImmediate && titleView.layer.animation(forKey: "position") != nil {   
-                } else {
-                    titleTransition.setFrame(view: titleView, frame: titleFrame)
-                }
-            }
-            
-            let backgroundFrame = CGRect(origin: CGPoint(x: availableSize.width + revealOffset, y: 0.0), size: CGSize(width: backgroundWidth, height: size.height))
-            transition.setFrame(view: self.backgroundView, frame: backgroundFrame)
-            
-            self.currentSize = size
-            
-            return size
-        }
-    }
-    
-    public final class View: UIView, ListSectionComponent.ChildView, ComponentTaggedView, UIGestureRecognizerDelegate {
+    public final class View: UIView, ListSectionComponent.ChildView, ListSectionComponentChildRevealView, ComponentTaggedView {
         private let textField = ComponentView<Empty>()
         
         private var modeSelector: ComponentView<Empty>?
@@ -475,16 +366,19 @@ public final class ListComposePollOptionComponent: Component {
         private var statusNode: RadialStatusNode?
         private var animationLayer: InlineStickerItemLayer?
         private var videoIconView: UIImageView?
+        private var webpageOverlayView: UIView?
+        private var webpageIconView: UIImageView?
         private let imageButton = HighlightTrackingButton()
         
         private var checkView: CheckView?
         
-        private var deleteRevealView: DeleteRevealView?
-        private var revealOffset: CGFloat = 0.0
-        public private(set) var isRevealed: Bool = false
-        
-        private var recognizer: RevealOptionsGestureRecognizer?
-        
+        let revealNode = ComposeOptionRevealNode()
+        private var contentView: UIView { self.revealNode.contentNode.view }
+        public var isRevealed: Bool { self.revealNode.isRevealOptionsActive }
+        public var revealOptionsSeparatorAlpha: CGFloat { self.revealNode.revealOptionsSeparatorAlpha }
+        public var revealOptionsSeparatorAlphaUpdated: (() -> Void)?
+        private var wasEditing = false
+
         private var customPlaceholder: ComponentView<Empty>?
         
         private var appliedMedia: AnyMediaReference?
@@ -523,7 +417,21 @@ public final class ListComposePollOptionComponent: Component {
                 
         public override init(frame: CGRect) {
             super.init(frame: CGRect())
-            
+
+            self.addSubview(self.revealNode.view)
+            self.revealNode.interactivelyOpened = { [weak self] in
+                guard let self else { return }
+                self.window?.endEditing(true)
+                self.closeSiblingRevealOptions()
+            }
+            self.revealNode.separatorAlphaUpdated = { [weak self] in
+                self?.revealOptionsSeparatorAlphaUpdated?()
+            }
+            self.revealNode.deleteAction = { [weak self] in
+                guard let self, let component = self.component, component.isEnabled else { return }
+                component.deleteAction?()
+            }
+
             self.imageButton.highligthedChanged = { [weak self] highlighted in
                 guard let self else {
                     return
@@ -559,6 +467,8 @@ public final class ListComposePollOptionComponent: Component {
         }
         
         public func activateInput() {
+            self.revealNode.setRevealOptionsOpened(false, animated: false)
+            self.closeSiblingRevealOptions()
             if let textFieldView = self.textField.view as? TextFieldComponent.View {
                 textFieldView.activateInput()
             }
@@ -576,99 +486,103 @@ public final class ListComposePollOptionComponent: Component {
             }
         }
         
-        override public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            if let recognizer = self.recognizer, gestureRecognizer == self.recognizer, recognizer.numberOfTouches == 0 {
-                let translation = recognizer.velocity(in: recognizer.view)
-                if abs(translation.y) > 4.0 && abs(translation.y) > abs(translation.x) * 2.5 {
-                    return false
-                }
+        private func closeSiblingRevealOptions() {
+            self.enumerateSiblings? { view in
+                (view as? View)?.revealNode.setRevealOptionsOpened(false, animated: true)
             }
-            return true
         }
-        
-        @objc private func handlePan(_ gestureRecognizer: UIPanGestureRecognizer) {
-            guard let component = self.component, component.deleteAction != nil else {
-                return
-            }
-            
-            let translation = gestureRecognizer.translation(in: self)
-            let velocity = gestureRecognizer.velocity(in: self)
-            let revealWidth: CGFloat = self.deleteRevealView?.currentSize.width ?? 74.0
-            
-            switch gestureRecognizer.state {
-            case .began:
-                self.window?.endEditing(true)
-                
-                if self.isRevealed {
-                    let location = gestureRecognizer.location(in: self)
-                    if location.x > self.bounds.width - revealWidth {
-                        gestureRecognizer.isEnabled = false
-                        gestureRecognizer.isEnabled = true
-                        return
-                    }
-                }
-                
-            case .changed:
-                var offset = self.revealOffset + translation.x
-                offset = max(-revealWidth * 6.0, min(0, offset))
-                
-                self.revealOffset = offset
-                self.state?.updated()
-                gestureRecognizer.setTranslation(CGPoint(), in: self)
-                
-            case .ended, .cancelled:
-                var shouldReveal = false
-                
-                if abs(velocity.x) >= 100.0 {
-                    shouldReveal = velocity.x < 0
-                } else {
-                    if self.revealOffset.isZero && self.revealOffset < 0 {
-                        shouldReveal = self.revealOffset < -revealWidth * 0.5
-                    } else if self.isRevealed {
-                        shouldReveal = self.revealOffset < -revealWidth * 0.3
-                    } else {
-                        shouldReveal = self.revealOffset < -revealWidth * 0.5
-                    }
-                }
-                
-                let isExtendedSwipe = self.revealOffset < -revealWidth * 2.0
 
-                if isExtendedSwipe && shouldReveal {
-                    component.deleteAction?()
-                    
-                    self.isRevealed = false
-                    let transition = ComponentTransition(animation: .curve(duration: 0.3, curve: .spring))
-                    self.revealOffset = 0.0
-                    self.state?.updated(transition: transition)
-                } else {
-                    let targetOffset: CGFloat = shouldReveal ? -revealWidth : 0.0
-                    self.isRevealed = shouldReveal
-                    
-                    let transition = ComponentTransition(animation: .curve(duration: 0.3, curve: .spring))
-                    self.revealOffset = targetOffset
-                    self.state?.updated(transition: transition)
-                }
-            default:
-                break
-            }
-        }
-        
-        @objc private func handleTap(_ gestureRecognizer: UITapGestureRecognizer) {
-            guard self.isRevealed else {
-                return
-            }
-            
-            let location = gestureRecognizer.location(in: self)
-            if location.x >= self.bounds.width + self.revealOffset {
-                self.component?.deleteAction?()
-            }
-        }
-        
         @objc private func imageButtonPressed() {
             guard let component = self.component else {
                 return
             }
             component.attachAction?()
+        }
+
+        private func updateWebpageIconView(frame: CGRect, tintColor: UIColor, transition: ComponentTransition) {
+            var webpageIconTransition = transition
+            let webpageIconView: UIImageView
+            if let current = self.webpageIconView {
+                webpageIconView = current
+            } else {
+                webpageIconTransition = webpageIconTransition.withAnimation(.none)
+                webpageIconView = UIImageView(image: UIImage(bundleImageName: "Chat/Context Menu/Link")?.withRenderingMode(.alwaysTemplate))
+                webpageIconView.isUserInteractionEnabled = false
+                self.webpageIconView = webpageIconView
+                self.contentView.addSubview(webpageIconView)
+
+                if !transition.animation.isImmediate {
+                    let alphaTransition: ComponentTransition = .easeInOut(duration: 0.2)
+                    alphaTransition.animateAlpha(view: webpageIconView, from: 0.0, to: 1.0)
+                    alphaTransition.animateScale(view: webpageIconView, from: 0.01, to: 1.0)
+                }
+            }
+            webpageIconView.tintColor = tintColor
+
+            let iconSize = webpageIconView.image?.size ?? CGSize(width: 30.0, height: 30.0)
+            let iconFrame = CGRect(origin: CGPoint(x: frame.center.x - iconSize.width * 0.5, y: frame.center.y - iconSize.height * 0.5), size: iconSize)
+            webpageIconTransition.setPosition(view: webpageIconView, position: iconFrame.center)
+            webpageIconTransition.setBounds(view: webpageIconView, bounds: CGRect(origin: CGPoint(), size: iconFrame.size))
+            self.contentView.bringSubviewToFront(webpageIconView)
+        }
+
+        private func removeWebpageIconView(transition: ComponentTransition) {
+            if let webpageIconView = self.webpageIconView {
+                self.webpageIconView = nil
+                if !transition.animation.isImmediate {
+                    let alphaTransition: ComponentTransition = .easeInOut(duration: 0.2)
+                    alphaTransition.setAlpha(view: webpageIconView, alpha: 0.0, completion: { [weak webpageIconView] _ in
+                        webpageIconView?.removeFromSuperview()
+                    })
+                    alphaTransition.setScale(view: webpageIconView, scale: 0.001)
+                } else {
+                    webpageIconView.removeFromSuperview()
+                }
+            }
+        }
+
+        private func updateWebpageOverlayView(frame: CGRect, transition: ComponentTransition) {
+            var webpageOverlayTransition = transition
+            let webpageOverlayView: UIView
+            if let current = self.webpageOverlayView {
+                webpageOverlayView = current
+            } else {
+                webpageOverlayTransition = webpageOverlayTransition.withAnimation(.none)
+                webpageOverlayView = UIView()
+                webpageOverlayView.isUserInteractionEnabled = false
+                webpageOverlayView.backgroundColor = UIColor(rgb: 0x000000, alpha: 0.3)
+                webpageOverlayView.layer.cornerRadius = 10.0
+                webpageOverlayView.clipsToBounds = true
+                self.webpageOverlayView = webpageOverlayView
+                self.contentView.addSubview(webpageOverlayView)
+
+                if !transition.animation.isImmediate {
+                    let alphaTransition: ComponentTransition = .easeInOut(duration: 0.2)
+                    alphaTransition.animateAlpha(view: webpageOverlayView, from: 0.0, to: 1.0)
+                    alphaTransition.animateScale(view: webpageOverlayView, from: 0.01, to: 1.0)
+                }
+            }
+
+            if let webpageIconView = self.webpageIconView {
+                self.contentView.insertSubview(webpageOverlayView, belowSubview: webpageIconView)
+            }
+            webpageOverlayTransition.setPosition(view: webpageOverlayView, position: frame.center)
+            webpageOverlayTransition.setBounds(view: webpageOverlayView, bounds: CGRect(origin: CGPoint(), size: frame.size))
+        }
+
+        private func removeWebpageOverlayView(transition: ComponentTransition) {
+            if let webpageOverlayView = self.webpageOverlayView {
+                self.webpageOverlayView = nil
+                if !transition.animation.isImmediate {
+                    let alphaTransition: ComponentTransition = .easeInOut(duration: 0.2)
+                    alphaTransition.setAlpha(view: webpageOverlayView, alpha: 0.0, completion: { [weak webpageOverlayView] _ in
+                        webpageOverlayView?.removeFromSuperview()
+                    })
+                    alphaTransition.setScale(view: webpageOverlayView, scale: 0.001)
+                } else {
+                    webpageOverlayView.removeFromSuperview()
+                }
+            }
         }
                 
         func update(component: ListComposePollOptionComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
@@ -678,13 +592,19 @@ public final class ListComposePollOptionComponent: Component {
             }
             
             let previousComponent = self.component
+            if let previousComponent, previousComponent.tag !== component.tag {
+                self.revealNode.reuse()
+            }
             self.component = component
             self.state = state
-            
-            var verticalInset: CGFloat = 12.0
-            if case .glass = component.style {
-                verticalInset = 16.0
+            let isEditing = component.externalState?.isEditing == true
+            if isEditing && !self.wasEditing {
+                self.revealNode.setRevealOptionsOpened(false, animated: false)
+                self.closeSiblingRevealOptions()
             }
+            self.wasEditing = isEditing
+
+            let verticalInset: CGFloat = 16.0
             var leftInset: CGFloat = 16.0
             var rightInset: CGFloat = 16.0
             let modeSelectorSize = CGSize(width: 32.0, height: 32.0)
@@ -732,11 +652,15 @@ public final class ListComposePollOptionComponent: Component {
                     enableInlineAnimations: component.enableInlineAnimations,
                     emptyLineHandling: component.emptyLineHandling,
                     externalHandlingForMultilinePaste: true,
-                    formatMenuAvailability: .none,
+                    formatMenuAvailability: component.formattingAvailable ? .available([.bold, .italic, .strikethrough, .underline, .monospace, .spoiler, .link]) : .none,
                     returnKeyType: component.returnKeyType,
                     lockedFormatAction: {
                     },
-                    present: { _ in
+                    present: { [weak self] c in
+                        guard let self, let component = self.component else {
+                            return
+                        }
+                        component.present?(c)
                     },
                     paste: { [weak self] data in
                         guard let self, let component = self.component else {
@@ -775,7 +699,7 @@ public final class ListComposePollOptionComponent: Component {
                     reorderIconTransition = reorderIconTransition.withAnimation(.none)
                     reorderIconView = UIImageView()
                     self.reorderIconView = reorderIconView
-                    self.addSubview(reorderIconView)
+                    self.contentView.addSubview(reorderIconView)
                     
                     if !transition.animation.isImmediate {
                         transition.animateAlpha(view: reorderIconView, from: 0.0, to: 1.0)
@@ -789,7 +713,7 @@ public final class ListComposePollOptionComponent: Component {
                     reorderIconSize = icon.size
                 }
                 
-                let reorderIconFrame = CGRect(origin: CGPoint(x: 22.0 + self.revealOffset, y: floor((size.height - reorderIconSize.height) * 0.5)), size: reorderIconSize)
+                let reorderIconFrame = CGRect(origin: CGPoint(x: 22.0, y: floor((size.height - reorderIconSize.height) * 0.5)), size: reorderIconSize)
                 reorderIconTransition.setPosition(view: reorderIconView, position: reorderIconFrame.center)
                 reorderIconTransition.setBounds(view: reorderIconView, bounds: CGRect(origin: CGPoint(), size: reorderIconFrame.size))
                 
@@ -816,7 +740,7 @@ public final class ListComposePollOptionComponent: Component {
                     addIconTransition = addIconTransition.withAnimation(.none)
                     addIconView = UIImageView()
                     self.addIconView = addIconView
-                    self.addSubview(addIconView)
+                    self.contentView.addSubview(addIconView)
                     
                     if !transition.animation.isImmediate {
                         transition.animateAlpha(view: addIconView, from: 0.0, to: 1.0)
@@ -830,7 +754,7 @@ public final class ListComposePollOptionComponent: Component {
                     addIconSize = icon.size
                 }
                 
-                let addIconFrame = CGRect(origin: CGPoint(x: 22.0 + self.revealOffset, y: floor((size.height - addIconSize.height) * 0.5)), size: addIconSize)
+                let addIconFrame = CGRect(origin: CGPoint(x: 22.0, y: floor((size.height - addIconSize.height) * 0.5)), size: addIconSize)
                 addIconTransition.setPosition(view: addIconView, position: addIconFrame.center)
                 addIconTransition.setBounds(view: addIconView, bounds: CGRect(origin: CGPoint(), size: addIconFrame.size))
             } else if let addIconView = self.addIconView {
@@ -846,10 +770,10 @@ public final class ListComposePollOptionComponent: Component {
                 }
             }
             
-            let textFieldFrame = CGRect(origin: CGPoint(x: leftInset - 16.0 + self.revealOffset, y: 0.0), size: textFieldSize)
+            let textFieldFrame = CGRect(origin: CGPoint(x: leftInset - 16.0, y: 0.0), size: textFieldSize)
             if let textFieldView = self.textField.view {
                 if textFieldView.superview == nil {
-                    self.addSubview(textFieldView)
+                    self.contentView.addSubview(textFieldView)
                     self.textField.parentState = state
                 }
                 transition.setFrame(view: textFieldView, frame: textFieldFrame)
@@ -869,7 +793,7 @@ public final class ListComposePollOptionComponent: Component {
                     animateIn = true
                     checkView = CheckView()
                     self.checkView = checkView
-                    self.addSubview(checkView)
+                    self.contentView.addSubview(checkView)
                     
                     checkView.action = { [weak self] in
                         guard let self, let component = self.component else {
@@ -879,7 +803,7 @@ public final class ListComposePollOptionComponent: Component {
                     }
                 }
                 let checkSize = CGSize(width: 22.0, height: 22.0)
-                let checkFrame = CGRect(origin: CGPoint(x: leftInset - checkSize.width - 20.0 + self.revealOffset, y: floor((size.height - checkSize.height) * 0.5)), size: checkSize)
+                let checkFrame = CGRect(origin: CGPoint(x: leftInset - checkSize.width - 20.0, y: floor((size.height - checkSize.height) * 0.5)), size: checkSize)
                 
                 checkTransition.setPosition(view: checkView, position: checkFrame.center)
                 checkTransition.setBounds(view: checkView, bounds: CGRect(origin: CGPoint(), size: checkFrame.size))
@@ -932,12 +856,12 @@ public final class ListComposePollOptionComponent: Component {
                     environment: {},
                     containerSize: availableSize
                 )
-                let attachButtonFrame = CGRect(origin: CGPoint(x: size.width - rightIconsInset - 7.0 - attachButtonSize.width + self.revealOffset, y: size.height - minHeight + floor((minHeight - attachButtonSize.height) * 0.5)), size: attachButtonSize)
+                let attachButtonFrame = CGRect(origin: CGPoint(x: size.width - rightIconsInset - 7.0 - attachButtonSize.width, y: size.height - minHeight + floor((minHeight - attachButtonSize.height) * 0.5)), size: attachButtonSize)
                 if let attachButtonView = attachButton.view as? PlainButtonComponent.View {
                     let alphaTransition: ComponentTransition = .easeInOut(duration: 0.2)
                     
                     if attachButtonView.superview == nil {
-                        self.addSubview(attachButtonView)
+                        self.contentView.addSubview(attachButtonView)
                         ComponentTransition.immediate.setAlpha(view: attachButtonView, alpha: 0.0)
                         ComponentTransition.immediate.setScale(view: attachButtonView, scale: 0.001)
                     }
@@ -967,7 +891,7 @@ public final class ListComposePollOptionComponent: Component {
             }
             
             let imageNodeSize = CGSize(width: 40.0, height: 40.0)
-            let imageNodeFrame = CGRect(origin: CGPoint(x: size.width - 16.0 - imageNodeSize.width + self.revealOffset, y: size.height - minHeight + floor((minHeight - imageNodeSize.height) * 0.5)), size: imageNodeSize)
+            let imageNodeFrame = CGRect(origin: CGPoint(x: size.width - 16.0 - imageNodeSize.width, y: size.height - minHeight + floor((minHeight - imageNodeSize.height) * 0.5)), size: imageNodeSize)
             
             var isSticker = false
             if let attachment = component.attachment, let file = attachment.media?.media as? TelegramMediaFile, file.isSticker || file.isCustomEmoji {
@@ -1008,13 +932,13 @@ public final class ListComposePollOptionComponent: Component {
                     )
                     animationLayer.isVisibleForAnimations = true
                     self.animationLayer = animationLayer
-                    self.layer.addSublayer(animationLayer)
+                    self.contentView.layer.addSublayer(animationLayer)
                 }
                 animationLayer.frame = CGRect(origin: CGPoint(x: imageNodeFrame.midX - animationSize.width * 0.5, y: imageNodeFrame.midY - animationSize.height * 0.5), size: animationSize)
                 
                 if self.imageButton.superview == nil {
                     self.imageButton.addTarget(self, action: #selector(self.imageButtonPressed), for: .touchUpInside)
-                    self.addSubview(self.imageButton)
+                    self.contentView.addSubview(self.imageButton)
                 }
                 self.imageButton.frame = imageNodeFrame
             } else if let animationLayer = self.animationLayer {
@@ -1041,20 +965,22 @@ public final class ListComposePollOptionComponent: Component {
                     imageNode = TransformImageNode()
                     imageNode.isUserInteractionEnabled = false
                     self.imageNode = imageNode
-                    self.addSubview(imageNode.view)
+                    self.contentView.addSubview(imageNode.view)
                 }
                 
                 imageNodeTransition.setPosition(view: imageNode.view, position: imageNodeFrame.center)
                 imageNodeTransition.setBounds(view: imageNode.view, bounds: CGRect(origin: CGPoint(), size: imageNodeFrame.size))
                 
                 var imageSize = imageNodeSize
-                var updateMedia = false
-                if self.appliedMedia != media {
+                let emptyColor = component.theme.list.mediaPlaceholderColor
+                let updateMedia = self.appliedMedia != media || previousComponent?.theme !== component.theme
+                if updateMedia {
                     self.appliedMedia = media
-                    updateMedia = true
                 }
                 
                 var isVideo = false
+                var webpageIconTintColor: UIColor?
+                var webpageHasImageThumbnail = false
                 if let image = media.media as? TelegramMediaImage, let largest = largestImageRepresentation(image.representations), let photoReference = media.concrete(TelegramMediaImage.self) {
                     imageSize = largest.dimensions.cgSize.aspectFilled(imageNodeSize)
                     
@@ -1093,6 +1019,35 @@ public final class ListComposePollOptionComponent: Component {
                             return context
                         }))
                     }
+                } else if let webpage = media.media as? TelegramMediaWebpage {
+                    if case let .Loaded(content) = webpage.content, let image = content.image {
+                        if let largest = largestImageRepresentation(image.representations) {
+                            imageSize = largest.dimensions.cgSize.aspectFilled(imageNodeSize)
+                        }
+                        if updateMedia {
+                            imageNode.setSignal(chatMessagePhoto(postbox: component.context.account.postbox, userLocation: .other, photoReference: .webPage(webPage: WebpageReference(webpage), media: image)))
+                            if let representation = smallestImageRepresentation(image.representations) {
+                                let _ = component.context.engine.resources.fetch(reference: .media(media: .webPage(webPage: WebpageReference(webpage), media: image), resource: representation.resource), userLocation: .other, userContentType: .image).startStandalone()
+                            }
+                        }
+                        webpageIconTintColor = .white
+                        webpageHasImageThumbnail = true
+                    } else {
+                        if updateMedia {
+                            imageNode.setSignal(.single({ arguments in
+                                let size = arguments.imageSize
+                                let context = DrawingContext(size: size)!
+                                context.withFlippedContext { context in
+                                    context.clear(CGRect(origin: .zero, size: size))
+                                    context.setFillColor(component.theme.list.itemAccentColor.withAlphaComponent(0.1).cgColor)
+                                    context.addPath(CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: 10.0, cornerHeight: 10.0, transform: nil))
+                                    context.fillPath()
+                                }
+                                return context
+                            }))
+                        }
+                        webpageIconTintColor = component.theme.list.itemAccentColor
+                    }
                 } else if let map = media.media as? TelegramMediaMap {
                     imageSize = CGSize(width: 40.0, height: 40.0)
                     if updateMedia {
@@ -1104,7 +1059,7 @@ public final class ListComposePollOptionComponent: Component {
                 let cornerRadius: CGFloat = 10.0
                 let makeLayout = imageNode.asyncLayout()
                 Queue.concurrentDefaultQueue().async {
-                    let apply = makeLayout(TransformImageArguments(corners: ImageCorners(radius: cornerRadius), imageSize: imageSize, boundingSize: imageNodeSize, intrinsicInsets: UIEdgeInsets(), emptyColor: component.theme.list.mediaPlaceholderColor))
+                    let apply = makeLayout(TransformImageArguments(corners: ImageCorners(radius: cornerRadius), imageSize: imageSize, boundingSize: imageNodeSize, intrinsicInsets: UIEdgeInsets(), emptyColor: emptyColor))
                     Queue.mainQueue().async {
                         apply()
                     }
@@ -1112,7 +1067,7 @@ public final class ListComposePollOptionComponent: Component {
                 
                 if self.imageButton.superview == nil {
                     self.imageButton.addTarget(self, action: #selector(self.imageButtonPressed), for: .touchUpInside)
-                    self.addSubview(self.imageButton)
+                    self.contentView.addSubview(self.imageButton)
                 }
                 self.imageButton.frame = imageNodeFrame
                 
@@ -1123,7 +1078,7 @@ public final class ListComposePollOptionComponent: Component {
                     } else {
                         statusNode = RadialStatusNode(backgroundNodeColor: UIColor(rgb: 0x000000, alpha: 0.5))
                         self.statusNode = statusNode
-                        self.addSubview(statusNode.view)
+                        self.contentView.addSubview(statusNode.view)
                     }
                     
                     let progressFrame = imageNodeFrame.insetBy(dx: 4.0, dy: 4.0)
@@ -1131,6 +1086,8 @@ public final class ListComposePollOptionComponent: Component {
                     statusNode.transitionToState(.progress(color: .white, lineWidth: 2.0 - UIScreenPixel, value: max(0.027, min(1.0, progress)), cancelEnabled: true, animateRotation: true))
                     
                     isVideo = false
+                    self.removeWebpageIconView(transition: transition)
+                    self.removeWebpageOverlayView(transition: transition)
                 } else if let statusNode = self.statusNode {
                     self.statusNode = nil
                     if !transition.animation.isImmediate {
@@ -1144,6 +1101,20 @@ public final class ListComposePollOptionComponent: Component {
                     }
                 }
                 
+                if attachment.progress == nil {
+                    if let webpageIconTintColor {
+                        if webpageHasImageThumbnail {
+                            self.updateWebpageOverlayView(frame: imageNodeFrame, transition: transition)
+                        } else {
+                            self.removeWebpageOverlayView(transition: transition)
+                        }
+                        self.updateWebpageIconView(frame: imageNodeFrame, tintColor: webpageIconTintColor, transition: transition)
+                    } else {
+                        self.removeWebpageIconView(transition: transition)
+                        self.removeWebpageOverlayView(transition: transition)
+                    }
+                }
+
                 if isVideo {
                     let videoIconView: UIImageView
                     if let current = self.videoIconView {
@@ -1151,7 +1122,7 @@ public final class ListComposePollOptionComponent: Component {
                     } else  {
                         videoIconView = UIImageView(image: UIImage(bundleImageName: "Media Gallery/PlayButton")?.withRenderingMode(.alwaysTemplate))
                         videoIconView.tintColor = .white
-                        self.addSubview(videoIconView)
+                        self.contentView.addSubview(videoIconView)
                         self.videoIconView = videoIconView
                         
                         if !transition.animation.isImmediate {
@@ -1186,6 +1157,8 @@ public final class ListComposePollOptionComponent: Component {
                     imageNode.view.removeFromSuperview()
                 }
                 self.imageButton.removeFromSuperview()
+                self.removeWebpageIconView(transition: transition)
+                self.removeWebpageOverlayView(transition: transition)
                 
                 if let videoIconView = self.videoIconView {
                     self.videoIconView = nil
@@ -1212,6 +1185,9 @@ public final class ListComposePollOptionComponent: Component {
                         statusNode.view.removeFromSuperview()
                     }
                 }
+            } else {
+                self.removeWebpageIconView(transition: transition)
+                self.removeWebpageOverlayView(transition: transition)
             }
             
             if let inputMode = component.inputMode {
@@ -1255,17 +1231,20 @@ public final class ListComposePollOptionComponent: Component {
                             }
                             component.toggleInputMode?()
                         },
-                        animateScale: false
+                        animateScale: false,
+                        // VoiceOver: the glyph shows what a tap switches to (the emoji face while typing, the keyboard
+                        // while the emoji panel is up), so it is named after that.
+                        accessibility: ComponentAccessibility(label: inputMode == .keyboard ? component.strings.EmojiInput_TabEmoji : component.strings.VoiceOver_Keyboard)
                     )),
                     environment: {},
                     containerSize: modeSelectorSize
                 )
-                let modeSelectorFrame = CGRect(origin: CGPoint(x: size.width - rightIconsInset - 4.0 - modeSelectorSize.width + self.revealOffset, y: size.height - minHeight + floor((minHeight - modeSelectorSize.height) * 0.5)), size: modeSelectorSize)
+                let modeSelectorFrame = CGRect(origin: CGPoint(x: size.width - rightIconsInset - 4.0 - modeSelectorSize.width, y: size.height - minHeight + floor((minHeight - modeSelectorSize.height) * 0.5)), size: modeSelectorSize)
                 if let modeSelectorView = modeSelector.view as? PlainButtonComponent.View {
                     let alphaTransition: ComponentTransition = .easeInOut(duration: 0.2)
                     
                     if modeSelectorView.superview == nil {
-                        self.addSubview(modeSelectorView)
+                        self.contentView.addSubview(modeSelectorView)
                         ComponentTransition.immediate.setAlpha(view: modeSelectorView, alpha: 0.0)
                         ComponentTransition.immediate.setScale(view: modeSelectorView, scale: 0.001)
                     }
@@ -1301,54 +1280,26 @@ public final class ListComposePollOptionComponent: Component {
                 }
             }
             
-            if let deleteAction = component.deleteAction {
-                var deleteRevealViewTransition = transition
-                let deleteRevealView: DeleteRevealView
-                if let current = self.deleteRevealView {
-                    deleteRevealView = current
-                } else {
-                    deleteRevealViewTransition = .immediate
-                    deleteRevealView = DeleteRevealView(title: component.strings.Common_Delete, color: component.theme.list.itemDisclosureActions.destructive.fillColor)
-                    deleteRevealView.tapped = { [weak self] action in
-                        guard let self else {
-                            return
-                        }
-                        if action {
-                            deleteAction()
-                        } else {
-                            self.revealOffset = 0.0
-                            self.isRevealed = false
-                            self.state?.updated(transition: .spring(duration: 0.3))
-                        }
-                    }
-                    self.deleteRevealView = deleteRevealView
-                    self.addSubview(deleteRevealView)
-                    
-                    if self.recognizer == nil {
-                        let recognizer = RevealOptionsGestureRecognizer(target: self, action: #selector(self.handlePan(_:)))
-                        recognizer.delegate = self
-                        self.addGestureRecognizer(recognizer)
-                        self.recognizer = recognizer
-                    }
-                }
-                
-                let _ = deleteRevealView.updateLayout(availableSize: size, revealOffset: self.revealOffset, transition: deleteRevealViewTransition)
-                deleteRevealView.frame = CGRect(origin: .zero, size: size)
-            } else {
-                if let deleteRevealView = self.deleteRevealView {
-                    self.deleteRevealView = nil
-                    deleteRevealView.removeFromSuperview()
-                }
-                
-                if let panGestureRecognizer = self.recognizer {
-                    self.recognizer = nil
-                    self.removeGestureRecognizer(panGestureRecognizer)
-                }
-                
-                self.isRevealed = false
-                self.revealOffset = 0.0
-            }
-            
+            let deleteColors = component.theme.list.itemDisclosureActions.destructive
+            self.revealNode.update(
+                size: size,
+                option: component.isEnabled && component.deleteAction != nil ? ItemListRevealOption(
+                    key: 0,
+                    title: component.strings.Common_Delete,
+                    icon: .none,
+                    color: deleteColors.fillColor,
+                    iconColor: deleteColors.foregroundColor,
+                    textColor: deleteColors.foregroundColor,
+                    isDestructive: true
+                ) : nil,
+                highlightColor: component.theme.list.itemHighlightedBackgroundColor
+            )
+            self.textFieldView?.inputTextView.accessibilityCustomActions = component.isEnabled && component.deleteAction != nil ? [
+                UIAccessibilityCustomAction(name: component.strings.Common_Delete, actionHandler: { [weak self] _ in
+                    return self?.revealNode.performDelete() ?? false
+                })
+            ] : nil
+
             self.separatorInset = leftInset
             
             return size
@@ -1359,10 +1310,7 @@ public final class ListComposePollOptionComponent: Component {
                 return
             }
             
-            var verticalInset: CGFloat = 12.0
-            if case .glass = component.style {
-                verticalInset = 16.0
-            }
+            let verticalInset: CGFloat = 16.0
             var leftInset: CGFloat = 16.0
             let rightInset: CGFloat = 16.0
             
@@ -1398,7 +1346,7 @@ public final class ListComposePollOptionComponent: Component {
                     if placeholderView.superview == nil {
                         placeholderView.layer.anchorPoint = CGPoint()
                         placeholderView.isUserInteractionEnabled = false
-                        self.insertSubview(placeholderView, at: 0)
+                        self.contentView.insertSubview(placeholderView, at: 0)
                     }
                     transition.setPosition(view: placeholderView, position: placeholderFrame.origin)
                     placeholderView.bounds = CGRect(origin: CGPoint(), size: placeholderFrame.size)
@@ -1420,61 +1368,6 @@ public final class ListComposePollOptionComponent: Component {
     
     public func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
         return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
-    }
-}
-
-final class RevealOptionsGestureRecognizer: UIPanGestureRecognizer {
-    var validatedGesture = false
-    var firstLocation: CGPoint = CGPoint()
-    
-    var allowAnyDirection = false
-    var lastVelocity: CGPoint = CGPoint()
-    
-    override public init(target: Any?, action: Selector?) {
-        super.init(target: target, action: action)
-        
-        if #available(iOS 13.4, *) {
-            self.allowedScrollTypesMask = .continuous
-        }
-        
-        self.maximumNumberOfTouches = 1
-    }
-    
-    override public func reset() {
-        super.reset()
-        
-        self.validatedGesture = false
-    }
-    
-    func becomeCancelled() {
-        self.state = .cancelled
-    }
-    
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesBegan(touches, with: event)
-        
-        let touch = touches.first!
-        self.firstLocation = touch.location(in: self.view)
-    }
-    
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        let location = touches.first!.location(in: self.view)
-        let translation = CGPoint(x: location.x - self.firstLocation.x, y: location.y - self.firstLocation.y)
-        
-        if !self.validatedGesture {
-            if !self.allowAnyDirection && translation.x > 0.0 {
-                self.state = .failed
-            } else if abs(translation.y) > 4.0 && abs(translation.y) > abs(translation.x) * 2.5 {
-                self.state = .failed
-            } else if abs(translation.x) > 4.0 && abs(translation.y) * 2.5 < abs(translation.x) {
-                self.validatedGesture = true
-            }
-        }
-        
-        if self.validatedGesture {
-            self.lastVelocity = self.velocity(in: self.view)
-            super.touchesMoved(touches, with: event)
-        }
     }
 }
 

@@ -8,6 +8,7 @@ import TelegramCore
 import SwiftSignalKit
 import AccountContext
 import ReactionSelectionNode
+import ReactionContextGeometry
 import Markdown
 import EntityKeyboard
 import AnimationCache
@@ -90,7 +91,7 @@ public final class ContextControllerActionsListActionItemNode: HighlightTracking
         
         self.isAccessibilityElement = true
         self.accessibilityLabel = item.text
-        self.accessibilityTraits = [.button]
+        self.accessibilityTraits = item.accessibilityIsSelected ? [.button, .selected] : [.button]
         
         self.addSubnode(self.titleLabelNode)
         self.addSubnode(self.subtitleNode)
@@ -206,6 +207,7 @@ public final class ContextControllerActionsListActionItemNode: HighlightTracking
     public func setItem(item: ContextMenuActionItem) {
         self.item = item
         self.accessibilityLabel = item.text
+        self.accessibilityTraits = item.accessibilityIsSelected ? [.button, .selected] : [.button]
     }
     
     public func update(presentationData: PresentationData, constrainedSize: CGSize) -> (minSize: CGSize, apply: (_ size: CGSize, _ transition: ContainedViewLayoutTransition) -> Void) {
@@ -236,7 +238,13 @@ public final class ContextControllerActionsListActionItemNode: HighlightTracking
         }
         
         let subtitleFont = Font.regular(presentationData.listsFontSize.baseDisplaySize * 14.0 / 17.0)
-        let subtitleColor = presentationData.theme.contextMenu.secondaryColor
+        var subtitleColor: UIColor
+        switch self.item.textColor {
+        case .destructive:
+            subtitleColor = presentationData.theme.contextMenu.destructiveColor
+        default:
+            subtitleColor = presentationData.theme.contextMenu.secondaryColor
+        }
         
         if let context = self.context {
             self.titleLabelNode.arguments = TextNodeWithEntities.Arguments(
@@ -264,6 +272,7 @@ public final class ContextControllerActionsListActionItemNode: HighlightTracking
             )
         case let .secondLineWithAttributedValue(subtitleValue):
             self.titleLabelNode.maximumNumberOfLines = 1
+            self.subtitleNode.maximumNumberOfLines = 3
             let mutableString = subtitleValue.mutableCopy() as! NSMutableAttributedString
             mutableString.addAttribute(.foregroundColor, value: subtitleColor, range: NSRange(location: 0, length: mutableString.length))
             mutableString.addAttribute(.font, value: subtitleFont, range: NSRange(location: 0, length: mutableString.length))
@@ -272,6 +281,8 @@ public final class ContextControllerActionsListActionItemNode: HighlightTracking
             self.titleLabelNode.maximumNumberOfLines = 0
             self.titleLabelNode.lineSpacing = 0.1
         }
+        // VoiceOver: the second line ("1 Person" under "Who Can See") is the item's value.
+        self.accessibilityValue = subtitle?.string
         
         let titleColor: UIColor
         let linkColor = presentationData.theme.list.itemAccentColor
@@ -596,10 +607,21 @@ public final class ContextControllerActionsListActionItemNode: HighlightTracking
             }
             
             if let iconSize {
+                let iconY: CGFloat
+                if case .secondLineWithAttributedValue = self.item.textLayout {
+                    if self.item.iconSource != nil {
+                        let textBlockFrame = titleFrame.union(subtitleFrame)
+                        iconY = floor(textBlockFrame.midY - iconSize.height * 0.5)
+                    } else {
+                        iconY = titleFrame.minY + floor((titleFrame.height - iconSize.height) / 2.0)
+                    }
+                } else {
+                    iconY = floor((size.height - iconSize.height) / 2.0)
+                }
                 let iconFrame = CGRect(
                     origin: CGPoint(
                         x: iconSideInset + floor((standardIconWidth - iconSize.width) * 0.5),
-                        y: floor((size.height - iconSize.height) / 2.0)
+                        y: iconY
                     ),
                     size: iconSize
                 )
@@ -663,6 +685,8 @@ private final class ContextControllerActionsListSeparatorItemNode: ASDisplayNode
         
         super.init()
         
+        // A divider between groups of items, not content.
+        self.separatorView.accessibilityElementsHidden = true
         self.view.addSubview(self.separatorView)
     }
     
@@ -710,6 +734,9 @@ private final class ContextControllerActionsListCustomItemNode: ASDisplayNode, C
     
     private var presentationData: PresentationData?
     private(set) var itemNode: ContextMenuCustomNode?
+    /// How wide the menu may grow for this item (`ContextMenuCustomNode.updateLayout(constrainedWidth:maximumWidth:constrainedHeight:)`),
+    /// set by the list before each layout, or nil where it may not grow.
+    var maximumWidth: CGFloat?
     
     init(
         getController: @escaping () -> ContextControllerProtocol?,
@@ -751,7 +778,12 @@ private final class ContextControllerActionsListCustomItemNode: ASDisplayNode, C
             self.addSubnode(itemNode)
         }
         
-        let itemLayoutAndApply = itemNode.updateLayout(constrainedWidth: constrainedSize.width, constrainedHeight: constrainedSize.height)
+        let itemLayoutAndApply: (CGSize, (CGSize, ContainedViewLayoutTransition) -> Void)
+        if let maximumWidth = self.maximumWidth {
+            itemLayoutAndApply = itemNode.updateLayout(constrainedWidth: constrainedSize.width, maximumWidth: maximumWidth, constrainedHeight: constrainedSize.height)
+        } else {
+            itemLayoutAndApply = itemNode.updateLayout(constrainedWidth: constrainedSize.width, constrainedHeight: constrainedSize.height)
+        }
         
         return (minSize: itemLayoutAndApply.0, apply: { size, transition in
             transition.updateFrame(node: itemNode, frame: CGRect(origin: CGPoint(), size: size), beginWithCurrentState: true)
@@ -806,8 +838,17 @@ public final class ContextControllerActionsListStackItem: ContextControllerActio
         private var params: Params?
         private var invalidatedItemNodes: Bool = false
         
+        /// How wide the list may grow past its standard width for a custom item that cannot show its content whole in it
+        /// (`ContextControllerActionsStackNodeImpl.maximumListWidth`), or nil to keep it within the standard width. Kept
+        /// here rather than in `params`, so a relayout of the list alone (a tip resolving) keeps it.
+        var maximumWidth: CGFloat?
+        
         var wantsFullWidth: Bool {
             return false
+        }
+        
+        var highlightedItemFrame: CGRect? {
+            return self.highlightedItemNode?.node.frame
         }
         
         init(
@@ -874,7 +915,9 @@ public final class ContextControllerActionsListStackItem: ContextControllerActio
                         return
                     }
                     strongSelf.tip = tip
-                    requestUpdate(.immediate)
+                    // A tip that resolves once the list is laid out (a placeholder replaced by text that wraps to
+                    // several lines) resizes the menu with the same spring as its other changes.
+                    requestUpdate(strongSelf.params != nil ? .animated(duration: 0.3, curve: .spring) : .immediate)
                 }).strict()
             }
             
@@ -977,6 +1020,11 @@ public final class ContextControllerActionsListStackItem: ContextControllerActio
             for i in 0 ..< self.itemNodes.count {
                 let item = self.itemNodes[i]
                 
+                // Only a custom item can ask for more than the standard width, and only as much as the menu fits on
+                // screen: the message menu's row about the message itself does, to show its date or author whole.
+                if let customItemNode = item.node as? ContextControllerActionsListCustomItemNode {
+                    customItemNode.maximumWidth = self.maximumWidth.map { max(standardMaxWidth, $0) }
+                }
                 let itemNodeLayout = item.node.update(
                     presentationData: presentationData,
                     constrainedSize: CGSize(width: standardMaxWidth, height: constrainedSize.height)
@@ -1401,6 +1449,10 @@ private final class ItemSelectionRecognizer: UIGestureRecognizer {
         self.initialLocation = nil
     }
     
+    func cancel() {
+        self.state = .failed
+    }
+    
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesBegan(touches, with: event)
         
@@ -1445,201 +1497,27 @@ private final class ItemSelectionRecognizer: UIGestureRecognizer {
     }
 }
 
-private final class LensTransitionContainerEffectViewImpl: UIView, LensTransitionContainerEffectView {
-    let glassView: UIVisualEffectView
-    let contentView: UIView?
-    
-    private var theme: PresentationTheme?
-    
-    init(contentView: UIView?) {
-        self.glassView = UIVisualEffectView()
-        self.contentView = contentView
-        
-        super.init(frame: CGRect())
-        
-        self.addSubview(self.glassView)
-        if let contentView {
-            self.glassView.contentView.addSubview(contentView)
-        }
-    }
-    
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-    
-    func update(theme: PresentationTheme) {
-        self.theme = theme
-        if #available(iOS 26.0, *) {
-            let glassEffectValue: UIGlassEffect
-            if theme.overallDarkAppearance {
-                glassEffectValue = UIGlassEffect(style: .regular)
-                //glassEffectValue.tintColor = UIColor(white: 1.0, alpha: 0.025)
-            } else {
-                glassEffectValue = UIGlassEffect(style: .regular)
-                //glassEffectValue.tintColor = UIColor(white: 1.0, alpha: 0.1)
-            }
-            self.glassView.effect = glassEffectValue
-        }
-    }
-    
-    func updateSize(size: CGSize, cornerRadius: CGFloat, transition: ComponentTransition) {
-        transition.animateView {
-            self.glassView.bounds.size = size
-            self.glassView.center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-            if #available(iOS 26.0, *) {
-                self.glassView.cornerConfiguration = .corners(radius: UICornerRadius(floatLiteral: cornerRadius))
-            }
-        }
-    }
-    
-    func updateSize(size: CGSize, transition: ComponentTransition) {
-        transition.setBounds(view: self, bounds: CGRect(origin: .zero, size: size))
-        transition.setBounds(view: self.glassView, bounds: CGRect(origin: .zero, size: size))
-        transition.setPosition(view: self.glassView, position: CGPoint(x: size.width * 0.5, y: size.height * 0.5))
-    }
-    
-    func updateSize(duration: Double, keyframes: [CGSize]) {
-        guard keyframes.count >= 2 else {
-            if let last = keyframes.last {
-                self.bounds.size = last
-                self.glassView.bounds.size = last
-                self.glassView.center = CGPoint(x: last.width * 0.5, y: last.height * 0.5)
-            }
-            return
-        }
-
-        // Start value
-        self.bounds.size = keyframes[0]
-        self.glassView.bounds.size = keyframes[0]
-        self.glassView.center = CGPoint(x: keyframes[0].width * 0.5, y: keyframes[0].height * 0.5)
-
-        let segmentCount = keyframes.count - 1
-        let relativeStep = 1.0 / Double(segmentCount)
-
-        var options: UIView.KeyframeAnimationOptions = [.calculationModeLinear]
-        options.insert(UIView.KeyframeAnimationOptions(rawValue: UIView.AnimationOptions.curveLinear.rawValue))
-        UIView.animateKeyframes(
-            withDuration: duration,
-            delay: 0.0,
-            options: options,
-            animations: {
-                for i in 0..<segmentCount {
-                    let nextSize = keyframes[i + 1]
-                    let relativeStartTime = Double(i) * relativeStep
-                    let relativeDuration = (i == segmentCount - 1) ? (1.0 - relativeStartTime) : relativeStep
-                    UIView.addKeyframe(
-                        withRelativeStartTime: relativeStartTime,
-                        relativeDuration: relativeDuration
-                    ) {
-                        self.bounds.size = nextSize
-                        self.glassView.bounds.size = nextSize
-                        self.glassView.center = CGPoint(x: nextSize.width * 0.5, y: nextSize.height * 0.5)
-                    }
-                }
-            },
-            completion: nil
-        )
-    }
-
-    func updatePosition(duration: Double, keyframes: [CGPoint]) {
-        guard keyframes.count >= 2 else {
-            if let last = keyframes.last {
-                self.center = last
-            }
-            return
-        }
-
-        self.center = keyframes[0]
-
-        let segmentCount = keyframes.count - 1
-        let relativeStep = 1.0 / Double(segmentCount)
-
-        var options: UIView.KeyframeAnimationOptions = [.calculationModeLinear]
-        options.insert(UIView.KeyframeAnimationOptions(rawValue: UIView.AnimationOptions.curveLinear.rawValue))
-        UIView.animateKeyframes(
-            withDuration: duration,
-            delay: 0.0,
-            options: options,
-            animations: {
-                for i in 0 ..< segmentCount {
-                    let nextPosition = keyframes[i + 1]
-                    let relativeStartTime = Double(i) * relativeStep
-                    let relativeDuration = (i == segmentCount - 1) ? (1.0 - relativeStartTime) : relativeStep
-                    UIView.addKeyframe(
-                        withRelativeStartTime: relativeStartTime,
-                        relativeDuration: relativeDuration
-                    ) {
-                        self.center = nextPosition
-                    }
-                }
-            },
-            completion: nil
-        )
-    }
-    
-    func updatePosition(position: CGPoint, transition: ComponentTransition) {
-        transition.setPosition(view: self, position: position)
-    }
-    
-    func updateCornerRadius(duration: Double, keyframes: [CGFloat]) {
-        guard #available(iOS 26.0, *) else {
-            return
-        }
-        
-        guard keyframes.count >= 2 else {
-            if let last = keyframes.last {
-                self.glassView.cornerConfiguration = .corners(radius: UICornerRadius(floatLiteral: last))
-            }
-            return
-        }
-        
-        // Start value
-        self.glassView.cornerConfiguration = .corners(radius: UICornerRadius(floatLiteral: keyframes[0]))
-        
-        let segmentCount = keyframes.count - 1
-        let relativeStep = 1.0 / Double(segmentCount)
-        
-        var options: UIView.KeyframeAnimationOptions = [.calculationModeLinear]
-        options.insert(UIView.KeyframeAnimationOptions(rawValue: UIView.AnimationOptions.curveLinear.rawValue))
-        UIView.animateKeyframes(
-            withDuration: duration,
-            delay: 0.0,
-            options: options,
-            animations: {
-                for i in 0 ..< segmentCount {
-                    let nextValue = keyframes[i + 1]
-                    let relativeStartTime = Double(i) * relativeStep
-                    let relativeDuration = (i == segmentCount - 1) ? (1.0 - relativeStartTime) : relativeStep
-                    UIView.addKeyframe(
-                        withRelativeStartTime: relativeStartTime,
-                        relativeDuration: relativeDuration
-                    ) {
-                        self.glassView.cornerConfiguration = .corners(radius: UICornerRadius(floatLiteral: nextValue))
-                    }
-                }
-            },
-            completion: nil
-        )
-    }
-    
-    func setTransitionFraction(value: CGFloat, duration: Double) {
-        let fraction = max(0.0, min(1.0, value))
-        let transition: ComponentTransition = duration == 0.0 ? .immediate : .easeInOut(duration: duration)
-        transition.setBlur(layer: self.glassView.contentView.layer, radius: (1.0 - fraction) * 4.0)
-        transition.setAlpha(view: self.glassView.contentView, alpha: fraction)
-    }
+/// A list menu's standard widths (`ContextController.Items`): its floor, 220pt or `minimumListWidth`, and the width its
+/// items are laid out in, 240pt (longer titles truncate); `listWidthIncrease` widens both.
+func contextMenuListStandardWidths(minimumListWidth: CGFloat?, listWidthIncrease: CGFloat) -> (min: CGFloat, max: CGFloat) {
+    return ((minimumListWidth ?? 220.0) + listWidthIncrease, 240.0 + listWidthIncrease)
 }
 
 public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, ContextControllerActionsStackNode {
+    public var usesClearGlass: Bool = false
+    public var glassBlurRadius: CGFloat?
+    public var minimumListWidth: CGFloat?
+    /// `ContextController.Items.listWidthIncrease`: added to a list's floor and to the width its items are laid out in.
+    public var listWidthIncrease: CGFloat = 0.0
+
     final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelegate {
         let backgroundContainer: GlassBackgroundContainerView
-        let backgroundContainerInset: CGFloat
-        var sourceExtractableContainer: ContextExtractableContainer?
         let contentContainer: LensTransitionContainer
         
         var requestUpdate: ((ContainedViewLayoutTransition) -> Void)?
         var requestPop: (() -> Void)?
         var transitionFraction: CGFloat = 0.0
+        var cancelItemSelectionGesture: (() -> Void)?
         
         private var panRecognizer: InteractiveTransitionGestureRecognizer?
         
@@ -1651,9 +1529,7 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         
         override init() {
             self.backgroundContainer = GlassBackgroundContainerView(spacing: 28.0)
-            self.contentContainer = LensTransitionContainer(effectView: LensTransitionContainerEffectViewImpl(contentView: nil))
-            
-            self.backgroundContainerInset = 32.0
+            self.contentContainer = LensTransitionContainer(frame: .zero)
             
             super.init()
             
@@ -1673,6 +1549,9 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         }
         
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if otherGestureRecognizer is ItemSelectionRecognizer {
+                return true
+            }
             return false
         }
         
@@ -1689,6 +1568,7 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         @objc private func panGesture(_ recognizer: UIPanGestureRecognizer) {
             switch recognizer.state {
             case .began:
+                self.cancelItemSelectionGesture?()
                 self.transitionFraction = 0.0
             case .changed:
                 let distanceFactor: CGFloat = recognizer.translation(in: self.view).x / self.bounds.width
@@ -1712,71 +1592,25 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
             }
         }
         
-        func animateIn(fromExtractableContainer extractableContainer: ContextExtractableContainer, fromRect: CGRect, presentationData: PresentationData, transition: ComponentTransition) {
-            let normalState = extractableContainer.normalState
-            //let sourceSize = normalState.size
-            let normalCornerRadius: CGFloat = normalState.cornerRadius
-            
-            let currentSize = self.contentContainer.bounds.size
-            
-            self.sourceExtractableContainer = extractableContainer
-            self.contentContainer.frame = CGRect(origin: CGPoint(), size: currentSize)
-            
-            let sourceEffectView = LensTransitionContainerEffectViewImpl(contentView: extractableContainer.extractableContentView)
-            sourceEffectView.update(theme: presentationData.theme)
-            
-            self.contentContainer.animateIn(fromRect: fromRect, toRect: CGRect(origin: CGPoint(), size: currentSize), fromCornerRadius: normalCornerRadius, toCornerRadius: 30.0, isDark: presentationData.theme.overallDarkAppearance, sourceEffectView: sourceEffectView)
+        func animateIn(from sourceView: UIView, sourceRect: CGRect, sourcePath: UIBezierPath?, alongsideAnimations: @escaping () -> Void) {
+            self.contentContainer.animateIn(from: sourceView, sourceRect: sourceRect, sourcePath: sourcePath, alongsideAnimations: alongsideAnimations)
         }
-        
-        func animateOut(toExtractableContainer extractableContainer: ContextExtractableContainer, toRect: CGRect, presentationData: PresentationData, transition: ComponentTransition) {
-            let normalState = extractableContainer.normalState
-            let normalCornerRadius: CGFloat = normalState.cornerRadius
 
-            let currentSize = self.contentContainer.bounds.size
-            self.contentContainer.frame = CGRect(origin: CGPoint(), size: currentSize)
-            
-            let sourceEffectView = LensTransitionContainerEffectViewImpl(contentView: extractableContainer.extractableContentView)
-            sourceEffectView.update(theme: presentationData.theme)
+        func animateOut(currentSource: (view: UIView, sourceRect: CGRect, sourcePath: UIBezierPath?)?, alongsideAnimations: @escaping () -> Void, completion: @escaping () -> Void) {
+            self.contentContainer.animateOut(currentSource: currentSource, alongsideAnimations: alongsideAnimations, completion: completion)
+        }
 
-            self.contentContainer.animateOut(fromRect: CGRect(origin: CGPoint(), size: currentSize), toRect: toRect, fromCornerRadius: 30.0, toCornerRadius: normalCornerRadius, isDark: presentationData.theme.overallDarkAppearance, sourceEffectView: sourceEffectView)
-        }
-        
-        func didAnimateOut(toExtractableContainer extractableContainer: ContextExtractableContainer) {
-            let normalState = extractableContainer.normalState
-            extractableContainer.extractableContentView.frame = CGRect(origin: CGPoint(), size: normalState.size)
-            extractableContainer.isHidden = false
-            extractableContainer.extractableContentView.alpha = 1.0
-            extractableContainer.addSubview(extractableContainer.extractableContentView)
-            extractableContainer.updateState(state: .normal, transition: .transition(.immediate), completion: nil)
-        }
-        
-        func update(presentationData: PresentationData, presentation: Presentation, size: CGSize, transition: ContainedViewLayoutTransition) {
+        func update(presentationData: PresentationData, presentation: Presentation, size: CGSize, usesClearGlass: Bool, glassBlurRadius: CGFloat?, transition: ContainedViewLayoutTransition) {
             let transition = ComponentTransition(transition)
             
             transition.setFrame(view: self.backgroundContainer, frame: CGRect(origin: CGPoint(), size: size))
             self.backgroundContainer.update(size: size, isDark: presentationData.theme.overallDarkAppearance, transition: transition)
             
-            if let effectView = self.contentContainer.effectView as? LensTransitionContainerEffectViewImpl {
-                effectView.update(theme: presentationData.theme)
-            }
             transition.setPosition(view: self.contentContainer, position: CGRect(origin: CGPoint(), size: size).center)
             transition.setBounds(view: self.contentContainer, bounds: CGRect(origin: CGPoint(), size: size))
-            self.contentContainer.update(size: size, cornerRadius: min(30.0, size.height * 0.5), isDark: presentationData.theme.overallDarkAppearance, transition: transition)
-            
-            //let backgroundContainerFrame = CGRect(origin: CGPoint(), size: size).insetBy(dx: -self.backgroundContainerInset, dy: -self.backgroundContainerInset)
-            
-            /*if self.backgroundContainer.bounds.size != backgroundContainerFrame.size {
-                self.backgroundContainer.update(size: backgroundContainerFrame.size, isDark: presentationData.theme.overallDarkAppearance, transition: transition)
-                transition.setFrame(view: self.backgroundContainer, frame: backgroundContainerFrame)
-            }
-            
-            transition.setFrame(view: self.backgroundView, frame: CGRect(origin: CGPoint(x: self.backgroundContainerInset, y: self.backgroundContainerInset), size: size))
-            self.backgroundView.update(size: size, cornerRadius: min(30.0, size.height * 0.5), isDark: presentationData.theme.overallDarkAppearance, tintColor: .init(kind: .panel), isInteractive: true, transition: transition)*/
-            
-            /*if let sourceExtractableContainer = self.sourceExtractableContainer {
-                transition.setFrame(view: sourceExtractableContainer.extractableContentView, frame: CGRect(origin: CGPoint(x: self.backgroundContainerInset, y: self.backgroundContainerInset), size: size))
-                sourceExtractableContainer.updateState(state: .extracted(size: size, cornerRadius: min(30.0, size.height * 0.5), state: .animatedIn), transition: .transition(transition.containedViewLayoutTransition), completion: nil)
-            }*/
+            self.backgroundContainer.nativeBlurRadius = glassBlurRadius
+            self.contentContainer.nativeBlurRadius = glassBlurRadius
+            self.contentContainer.update(size: size, cornerRadius: min(30.0, size.height * 0.5), isDark: presentationData.theme.overallDarkAppearance, tintColor: GlassBackgroundView.TintColor(kind: usesClearGlass ? .custom(style: .clear, color: .clear) : .panel), transition: transition)
         }
     }
     
@@ -1785,6 +1619,8 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         let requestUpdate: (ContainedViewLayoutTransition) -> Void
         let item: ContextControllerActionsStackItem
         let node: ContextControllerActionsStackItemNode
+        /// Scrolls the item inside a height it is taller than (`ContextControllerActionsStackNodeImpl.maxHeight`).
+        let scrollView: UIScrollView
         let dimNode: ASDisplayNode
         var tip: ContextController.Tip?
         let tipSignal: Signal<ContextController.Tip?, NoError>?
@@ -1822,6 +1658,16 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
                 requestUpdateApparentHeight: requestUpdateApparentHeight
             )
             
+            self.scrollView = UIScrollView()
+            self.scrollView.isScrollEnabled = false
+            self.scrollView.delaysContentTouches = false
+            self.scrollView.canCancelContentTouches = true
+            self.scrollView.showsHorizontalScrollIndicator = false
+            // Clear of the glass's rounded corners.
+            self.scrollView.verticalScrollIndicatorInsets = UIEdgeInsets(top: 20.0, left: 0.0, bottom: 20.0, right: 0.0)
+            self.scrollView.scrollsToTop = false
+            self.scrollView.contentInsetAdjustmentBehavior = .never
+            
             self.dimNode = ASDisplayNode()
             self.dimNode.isUserInteractionEnabled = false
             self.dimNode.alpha = 0.0
@@ -1838,10 +1684,12 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
             
             self.clipsToBounds = true
             
-            self.addSubnode(self.node)
+            self.view.addSubview(self.scrollView)
+            self.scrollView.addSubview(self.node.view)
             self.addSubnode(self.dimNode)
             
-            if let tipSignal = tipSignal {
+            // A list item shows its tip inline (`updateTip` skips it) and runs the signal itself.
+            if let tipSignal = tipSignal, !(item is ContextControllerActionsListStackItem) {
                 self.tipDisposable = (tipSignal
                 |> deliverOnMainQueue).start(next: { [weak self] tip in
                     guard let strongSelf = self else {
@@ -1923,6 +1771,33 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
             }
         }
         
+        /// With a height limit (`allowsScrolling`), the item scrolls when it is taller than the container (`size`);
+        /// otherwise it stays at its top, as it is clipped while a pop or a bounce shortens the container.
+        func updateScrolling(size: CGSize, contentHeight: CGFloat, allowsScrolling: Bool, transition: ContainedViewLayoutTransition) {
+            transition.updateFrame(view: self.scrollView, frame: CGRect(origin: CGPoint(), size: size), beginWithCurrentState: true)
+            let isScrollEnabled = allowsScrolling && contentHeight > size.height + 0.5
+            self.scrollView.contentSize = CGSize(width: size.width, height: isScrollEnabled ? contentHeight : size.height)
+            let maxContentOffsetY = isScrollEnabled ? contentHeight - size.height : 0.0
+            if self.scrollView.contentOffset.y > maxContentOffsetY {
+                self.scrollView.contentOffset = CGPoint(x: 0.0, y: maxContentOffsetY)
+            }
+            if self.scrollView.isScrollEnabled != isScrollEnabled {
+                self.scrollView.isScrollEnabled = isScrollEnabled
+                if isScrollEnabled {
+                    // Nothing else shows that the rest is in the menu.
+                    self.scrollView.flashScrollIndicators()
+                }
+            }
+        }
+        
+        private func scrollToHighlightedItem() {
+            guard self.scrollView.isScrollEnabled, let node = self.node as? ContextControllerActionsListStackItem.Node, let frame = node.highlightedItemFrame else {
+                return
+            }
+            // With the list's padding, so the first and last items scroll to the ends.
+            self.scrollView.scrollRectToVisible(node.view.convert(frame.insetBy(dx: 0.0, dy: -10.0), to: self.scrollView), animated: true)
+        }
+        
         func updateDimNode(presentationData: PresentationData, size: CGSize, transitionFraction: CGFloat, transition: ContainedViewLayoutTransition) {
             self.dimNode.backgroundColor = presentationData.theme.contextMenu.sectionSeparatorColor
             
@@ -1951,10 +1826,12 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         
         func decreaseHighlightedIndex() {
             self.node.decreaseHighlightedIndex()
+            self.scrollToHighlightedItem()
         }
         
         func increaseHighlightedIndex() {
             self.node.increaseHighlightedIndex()
+            self.scrollToHighlightedItem()
         }
     }
     
@@ -1968,6 +1845,16 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
     private var dismissingItemContainers: [(container: ItemContainer, isPopped: Bool)] = []
     
     private var selectionPanGesture: ItemSelectionRecognizer?
+    private var isPanSelectionRequested: Bool = false
+    private var isTopItemScrollable: Bool = false
+    
+    /// The tallest the menu may be, or nil for no limit. An item taller than this (a tip below it taking its share)
+    /// scrolls inside it, in the menu's glass, rather than running past it.
+    public var maxHeight: CGFloat?
+    /// The widest a list may grow, past its standard 240pt, for a custom item that cannot show its content whole in that
+    /// width (`ContextMenuCustomNode.updateLayout(constrainedWidth:maximumWidth:constrainedHeight:)`): as wide as the menu
+    /// fits on screen. Nil keeps every list within its standard width.
+    public var maximumListWidth: CGFloat?
     
     public var topReactionItems: ContextControllerReactionItems? {
         return self.itemContainers.last?.reactionItems
@@ -1983,6 +1870,14 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
     
     public var storedScrollingState: CGFloat? {
         return self.itemContainers.last?.storedScrollingState
+    }
+    
+    /// The submenu on top, when one has been pushed onto the root menu.
+    public var topPushedItemId: ObjectIdentifier? {
+        guard self.itemContainers.count > 1, let itemContainer = self.itemContainers.last else {
+            return nil
+        }
+        return ObjectIdentifier(itemContainer)
     }
     
     public init(
@@ -2014,6 +1909,10 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
                 return
             }
             strongSelf.pop()
+        }
+        
+        self.navigationContainer.cancelItemSelectionGesture = { [weak self] in
+            self?.selectionPanGesture?.cancel()
         }
         
         let selectionPanGesture = ItemSelectionRecognizer(target: self, action: #selector(self.panGesture(_:)))
@@ -2188,6 +2087,7 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         
         struct ItemLayout {
             var size: CGSize
+            var contentHeight: CGFloat
             var apparentHeight: CGFloat
             var transitionFraction: CGFloat
             var alphaTransitionFraction: CGFloat
@@ -2231,7 +2131,6 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
             let additionalBottomInset: CGFloat
             
             if itemContainer.node.wantsFullWidth {
-                itemContainerConstrainedSize = CGSize(width: constrainedSize.width, height: itemConstrainedHeight)
                 standardMaxWidth = 240.0
                 standardMinWidth = standardMaxWidth
                 
@@ -2241,11 +2140,18 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
                 } else {
                     additionalBottomInset = 0.0
                 }
+                // Its tip goes below the glass too: an item that fits itself to its height gets what the limit leaves.
+                let fittedHeight = contextMenuStackItemVisibleHeight(contentHeight: itemConstrainedHeight, maxHeight: self.maxHeight, tipExtent: tip.flatMap { tipSpacing + $0.tipHeight } ?? 0.0)
+                itemContainerConstrainedSize = CGSize(width: constrainedSize.width, height: fittedHeight)
             } else {
                 itemContainerConstrainedSize = CGSize(width: constrainedSize.width, height: itemConstrainedHeight)
-                standardMinWidth = 220.0
-                standardMaxWidth = 240.0
+                let widths = contextMenuListStandardWidths(minimumListWidth: self.minimumListWidth, listWidthIncrease: self.listWidthIncrease)
+                standardMinWidth = widths.min
+                standardMaxWidth = widths.max
                 additionalBottomInset = 0.0
+                if let listNode = itemContainer.node as? ContextControllerActionsListStackItem.Node {
+                    listNode.maximumWidth = self.maximumListWidth
+                }
             }
             
             let itemSize = itemContainer.update(
@@ -2257,19 +2163,26 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
                 transitionFraction: alphaTransitionFraction,
                 transition: itemContainerTransition
             )
-            if i == self.itemContainers.count - 1 {
-                topItemSize = itemSize.size
-            }
-            
             if !itemContainer.node.wantsFullWidth {
                 if let (tipNode, tipHeight) = itemContainer.updateTip(presentationData: presentationData, presentation: presentation, width: itemSize.size.width, transition: itemContainerTransition) {
                     tip = TipLayout(tipNode: tipNode, tipHeight: tipHeight)
                 }
             }
             
+            var visibleSize = itemSize.size
+            visibleSize.height = contextMenuStackItemVisibleHeight(contentHeight: itemSize.size.height, maxHeight: self.maxHeight, tipExtent: tip.flatMap { tipSpacing + $0.tipHeight } ?? 0.0)
+            // An item's apparent height can exceed its size (the reactions list stretches its glass while pulled past its
+            // top): only a menu's height limit caps it.
+            let apparentHeight = self.maxHeight == nil ? itemSize.apparentHeight : min(itemSize.apparentHeight, visibleSize.height)
+            
+            if i == self.itemContainers.count - 1 {
+                topItemSize = visibleSize
+            }
+            
             itemLayouts.append(ItemLayout(
-                size: itemSize.size,
-                apparentHeight: itemSize.apparentHeight,
+                size: visibleSize,
+                contentHeight: itemSize.size.height,
+                apparentHeight: apparentHeight,
                 transitionFraction: transitionFraction,
                 alphaTransitionFraction: alphaTransitionFraction,
                 itemTransition: itemContainerTransition,
@@ -2304,7 +2217,7 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         let previousNavigationContainerFrame = self.navigationContainer.frame
         transition.updateFrame(node: self.navigationContainer, frame: navigationContainerFrame, beginWithCurrentState: true)
         if !navigationContainerFrame.isEmpty {
-            self.navigationContainer.update(presentationData: presentationData, presentation: presentation, size: navigationContainerFrame.size, transition: transition)
+            self.navigationContainer.update(presentationData: presentationData, presentation: presentation, size: navigationContainerFrame.size, usesClearGlass: self.usesClearGlass, glassBlurRadius: self.glassBlurRadius, transition: transition)
         }
         
         for i in 0 ..< self.itemContainers.count {
@@ -2321,6 +2234,7 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
             let itemFrame = CGRect(origin: CGPoint(x: xOffset, y: 0.0), size: CGSize(width: itemLayouts[i].size.width, height: navigationContainerFrame.height))
             
             itemLayouts[i].itemTransition.updateFrame(node: self.itemContainers[i], frame: itemFrame, beginWithCurrentState: true)
+            self.itemContainers[i].updateScrolling(size: itemFrame.size, contentHeight: itemLayouts[i].contentHeight, allowsScrolling: self.maxHeight != nil, transition: itemLayouts[i].itemTransition)
             if itemLayouts[i].animateAppearingContainer {
                 transition.animatePositionAdditive(node: self.itemContainers[i], offset: CGPoint(x: itemFrame.width, y: 0.0))
             }
@@ -2379,6 +2293,10 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         }
         self.dismissingItemContainers.removeAll()
         
+        // A press and drag across the items would fight the scrolling.
+        self.isTopItemScrollable = self.itemContainers.last?.scrollView.isScrollEnabled ?? false
+        self.selectionPanGesture?.isEnabled = self.isPanSelectionRequested && !self.isTopItemScrollable
+        
         return CGSize(width: topItemWidth, height: topItemSize.height)
     }
     
@@ -2407,8 +2325,9 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
     }
     
     public func updatePanSelection(isEnabled: Bool) {
+        self.isPanSelectionRequested = isEnabled
         if let selectionPanGesture = self.selectionPanGesture {
-            selectionPanGesture.isEnabled = isEnabled
+            selectionPanGesture.isEnabled = isEnabled && !self.isTopItemScrollable
         }
     }
     
@@ -2423,15 +2342,31 @@ public final class ContextControllerActionsStackNodeImpl: ASDisplayNode, Context
         }
     }
     
-    func animateIn(fromExtractableContainer extractableContainer: ContextExtractableContainer, fromRect: CGRect, presentationData: PresentationData, transition: ComponentTransition) {
-        self.navigationContainer.animateIn(fromExtractableContainer: extractableContainer, fromRect: fromRect, presentationData: presentationData, transition: transition)
+    static var supportsLiquidMorph: Bool {
+        return LensTransitionContainer.isMorphSupported
     }
-    
-    func animateOut(toExtractableContainer extractableContainer: ContextExtractableContainer, toRect: CGRect, presentationData: PresentationData, transition: ComponentTransition) {
-        self.navigationContainer.animateOut(toExtractableContainer: extractableContainer, toRect: toRect, presentationData: presentationData, transition: transition)
+
+    func animateIn(from sourceView: UIView, sourceRect: CGRect, sourcePath: UIBezierPath?, alongsideAnimations: @escaping () -> Void) {
+        let accessories = self.subnodes?.filter { $0 !== self.navigationContainer } ?? []
+        for node in accessories {
+            node.alpha = 0.0
+        }
+        self.navigationContainer.animateIn(from: sourceView, sourceRect: sourceRect, sourcePath: sourcePath, alongsideAnimations: {
+            for node in accessories {
+                node.alpha = 1.0
+            }
+            alongsideAnimations()
+        })
     }
-    
-    func didAnimateOut(toExtractableContainer extractableContainer: ContextExtractableContainer) {
-        self.navigationContainer.didAnimateOut(toExtractableContainer: extractableContainer)
+
+    /// `currentSource` is the morph source's outline resolved for this close, as `animateIn` was given it at opening.
+    func animateOut(currentSource: (view: UIView, sourceRect: CGRect, sourcePath: UIBezierPath?)?, alongsideAnimations: @escaping () -> Void, completion: @escaping () -> Void) {
+        let accessories = self.subnodes?.filter { $0 !== self.navigationContainer } ?? []
+        self.navigationContainer.animateOut(currentSource: currentSource, alongsideAnimations: {
+            for node in accessories {
+                node.alpha = 0.0
+            }
+            alongsideAnimations()
+        }, completion: completion)
     }
 }

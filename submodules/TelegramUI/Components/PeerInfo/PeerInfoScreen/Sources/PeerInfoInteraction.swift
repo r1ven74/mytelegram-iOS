@@ -3,16 +3,15 @@ import UIKit
 import Display
 import AsyncDisplayKit
 import TelegramCore
-import Postbox
 import SwiftSignalKit
 import AccountContext
 import StatisticsUI
+import PeerInfoData
 
 final class PeerInfoInteraction {
     let openChat: (EnginePeer.Id?) -> Void
     let openUsername: (String, Bool, Promise<Bool>?) -> Void
     let openPhone: (String, ASDisplayNode, ContextGesture?, Promise<Bool>?) -> Void
-    let editingOpenNotificationSettings: () -> Void
     let editingOpenSoundSettings: () -> Void
     let editingToggleShowMessageText: (Bool) -> Void
     let requestDeleteContact: () -> Void
@@ -23,13 +22,19 @@ final class PeerInfoInteraction {
     let openAddContact: () -> Void
     let updateBlocked: (Bool) -> Void
     let openReport: (PeerInfoReportType) -> Void
+    let openDeleteReaction: (EngineMessage.Id) -> Void
     let openShareBot: () -> Void
     let openAddBotToGroup: () -> Void
+    let openAgentConnect: () -> Void
+    let setAgentActiveProvider: (String) -> Void
+    let openAgentProviderContextMenu: (String, ASDisplayNode, ContextGesture?) -> Void
     let performBotCommand: (PeerInfoBotCommand) -> Void
     let editingOpenPublicLinkSetup: () -> Void
     let editingOpenNameColorSetup: () -> Void
     let editingOpenInviteLinksSetup: () -> Void
     let editingOpenDiscussionGroupSetup: () -> Void
+    let editingOpenAddToCommunity: () -> Void
+    let editingRemoveFromCommunity: (EnginePeer.Id) -> Void
     let editingOpenPostSuggestionsSetup: () -> Void
     let editingOpenRevenue: () -> Void
     let editingOpenStars: () -> Void
@@ -41,11 +46,10 @@ final class PeerInfoInteraction {
     let editingOpenAutoremoveMesages: () -> Void
     let openPermissions: () -> Void
     let openLocation: () -> Void
-    let editingOpenSetupLocation: () -> Void
-    let openPeerInfo: (Peer, Bool) -> Void
+    let openPeerInfo: (EnginePeer, Bool) -> Void
     let performMemberAction: (PeerInfoMember, PeerInfoMemberAction) -> Void
     let openPeerInfoContextMenu: (PeerInfoContextSubject, ASDisplayNode, CGRect?) -> Void
-    let performBioLinkAction: (TextLinkItemActionType, TextLinkItem) -> Void
+    let performBioLinkAction: (TextLinkItemActionType, TextLinkItem, ASDisplayNode?, CGRect?) -> Void
     let requestLayout: (Bool) -> Void
     let openEncryptionKey: () -> Void
     let openSettings: (PeerInfoSettingsSection) -> Void
@@ -60,6 +64,7 @@ final class PeerInfoInteraction {
     let openAddMember: () -> Void
     let openQrCode: () -> Void
     let editingOpenReactionsSetup: () -> Void
+    let editingOpenWelcomeMessages: () -> Void
     let dismissInput: () -> Void
     let openForumSettings: () -> Void
     let displayTopicsLimited: (TopicsLimitedReason) -> Void
@@ -83,12 +88,12 @@ final class PeerInfoInteraction {
     let editingOpenVerifyAccounts: () -> Void
     let editingToggleAutoTranslate: (Bool) -> Void
     let displayAutoTranslateLocked: () -> Void
+    let editingOpenBusinessChatBots: () -> Void
     let getController: () -> ViewController?
     
     init(
         openUsername: @escaping (String, Bool, Promise<Bool>?) -> Void,
         openPhone: @escaping (String, ASDisplayNode, ContextGesture?, Promise<Bool>?) -> Void,
-        editingOpenNotificationSettings: @escaping () -> Void,
         editingOpenSoundSettings: @escaping () -> Void,
         editingToggleShowMessageText: @escaping (Bool) -> Void,
         requestDeleteContact: @escaping () -> Void,
@@ -100,13 +105,19 @@ final class PeerInfoInteraction {
         openAddContact: @escaping () -> Void,
         updateBlocked: @escaping (Bool) -> Void,
         openReport: @escaping (PeerInfoReportType) -> Void,
+        openDeleteReaction: @escaping (EngineMessage.Id) -> Void,
         openShareBot: @escaping () -> Void,
         openAddBotToGroup: @escaping () -> Void,
+        openAgentConnect: @escaping () -> Void,
+        setAgentActiveProvider: @escaping (String) -> Void,
+        openAgentProviderContextMenu: @escaping (String, ASDisplayNode, ContextGesture?) -> Void,
         performBotCommand: @escaping (PeerInfoBotCommand) -> Void,
         editingOpenPublicLinkSetup: @escaping () -> Void,
         editingOpenNameColorSetup: @escaping () -> Void,
         editingOpenInviteLinksSetup: @escaping () -> Void,
         editingOpenDiscussionGroupSetup: @escaping () -> Void,
+        editingOpenAddToCommunity: @escaping () -> Void,
+        editingRemoveFromCommunity: @escaping (EnginePeer.Id) -> Void,
         editingOpenPostSuggestionsSetup: @escaping () -> Void,
         editingOpenRevenue: @escaping () -> Void,
         editingOpenStars: @escaping () -> Void,
@@ -118,11 +129,10 @@ final class PeerInfoInteraction {
         editingOpenAutoremoveMesages: @escaping () -> Void,
         openPermissions: @escaping () -> Void,
         openLocation: @escaping () -> Void,
-        editingOpenSetupLocation: @escaping () -> Void,
-        openPeerInfo: @escaping (Peer, Bool) -> Void,
+        openPeerInfo: @escaping (EnginePeer, Bool) -> Void,
         performMemberAction: @escaping (PeerInfoMember, PeerInfoMemberAction) -> Void,
         openPeerInfoContextMenu: @escaping (PeerInfoContextSubject, ASDisplayNode, CGRect?) -> Void,
-        performBioLinkAction: @escaping (TextLinkItemActionType, TextLinkItem) -> Void,
+        performBioLinkAction: @escaping (TextLinkItemActionType, TextLinkItem, ASDisplayNode?, CGRect?) -> Void,
         requestLayout: @escaping (Bool) -> Void,
         openEncryptionKey: @escaping () -> Void,
         openSettings: @escaping (PeerInfoSettingsSection) -> Void,
@@ -137,6 +147,7 @@ final class PeerInfoInteraction {
         openAddMember: @escaping () -> Void,
         openQrCode: @escaping () -> Void,
         editingOpenReactionsSetup: @escaping () -> Void,
+        editingOpenWelcomeMessages: @escaping () -> Void,
         dismissInput: @escaping () -> Void,
         openForumSettings: @escaping () -> Void,
         displayTopicsLimited: @escaping (TopicsLimitedReason) -> Void,
@@ -160,11 +171,11 @@ final class PeerInfoInteraction {
         editingOpenVerifyAccounts: @escaping () -> Void,
         editingToggleAutoTranslate: @escaping (Bool) -> Void,
         displayAutoTranslateLocked: @escaping () -> Void,
+        editingOpenBusinessChatBots: @escaping () -> Void,
         getController: @escaping () -> ViewController?
     ) {
         self.openUsername = openUsername
         self.openPhone = openPhone
-        self.editingOpenNotificationSettings = editingOpenNotificationSettings
         self.editingOpenSoundSettings = editingOpenSoundSettings
         self.editingToggleShowMessageText = editingToggleShowMessageText
         self.requestDeleteContact = requestDeleteContact
@@ -176,13 +187,19 @@ final class PeerInfoInteraction {
         self.openAddContact = openAddContact
         self.updateBlocked = updateBlocked
         self.openReport = openReport
+        self.openDeleteReaction = openDeleteReaction
         self.openShareBot = openShareBot
         self.openAddBotToGroup = openAddBotToGroup
+        self.openAgentConnect = openAgentConnect
+        self.setAgentActiveProvider = setAgentActiveProvider
+        self.openAgentProviderContextMenu = openAgentProviderContextMenu
         self.performBotCommand = performBotCommand
         self.editingOpenPublicLinkSetup = editingOpenPublicLinkSetup
         self.editingOpenNameColorSetup = editingOpenNameColorSetup
         self.editingOpenInviteLinksSetup = editingOpenInviteLinksSetup
         self.editingOpenDiscussionGroupSetup = editingOpenDiscussionGroupSetup
+        self.editingOpenAddToCommunity = editingOpenAddToCommunity
+        self.editingRemoveFromCommunity = editingRemoveFromCommunity
         self.editingOpenPostSuggestionsSetup = editingOpenPostSuggestionsSetup
         self.editingOpenRevenue = editingOpenRevenue
         self.editingOpenStars = editingOpenStars
@@ -194,7 +211,6 @@ final class PeerInfoInteraction {
         self.editingOpenAutoremoveMesages = editingOpenAutoremoveMesages
         self.openPermissions = openPermissions
         self.openLocation = openLocation
-        self.editingOpenSetupLocation = editingOpenSetupLocation
         self.openPeerInfo = openPeerInfo
         self.performMemberAction = performMemberAction
         self.openPeerInfoContextMenu = openPeerInfoContextMenu
@@ -213,6 +229,7 @@ final class PeerInfoInteraction {
         self.openAddMember = openAddMember
         self.openQrCode = openQrCode
         self.editingOpenReactionsSetup = editingOpenReactionsSetup
+        self.editingOpenWelcomeMessages = editingOpenWelcomeMessages
         self.dismissInput = dismissInput
         self.openForumSettings = openForumSettings
         self.displayTopicsLimited = displayTopicsLimited
@@ -236,6 +253,7 @@ final class PeerInfoInteraction {
         self.editingOpenVerifyAccounts = editingOpenVerifyAccounts
         self.editingToggleAutoTranslate = editingToggleAutoTranslate
         self.displayAutoTranslateLocked = displayAutoTranslateLocked
+        self.editingOpenBusinessChatBots = editingOpenBusinessChatBots
         self.getController = getController
     }
 }

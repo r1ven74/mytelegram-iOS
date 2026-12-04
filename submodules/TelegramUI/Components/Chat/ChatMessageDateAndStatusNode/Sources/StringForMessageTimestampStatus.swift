@@ -1,5 +1,4 @@
 import Foundation
-import Postbox
 import TelegramCore
 import TelegramPresentationData
 import TelegramUIPreferences
@@ -62,7 +61,72 @@ private func monthAtIndex(_ index: Int, strings: PresentationStrings) -> String 
     }
 }
 
-public func stringForMessageTimestampStatus(accountPeerId: PeerId, message: Message, dateTimeFormat: PresentationDateTimeFormat, nameDisplayOrder: PresentationPersonNameOrder, strings: PresentationStrings, format: MessageTimestampStatusFormat = .regular, associatedData: ChatMessageItemAssociatedData, ignoreAuthor: Bool = false) -> String {
+/// Who a message is signed by where its time is shown: a post's signature or author, a business bot's title. Without
+/// bubbles the message's context menu shows it instead (spec 5.9).
+public func messageTimestampStatusAuthorTitle(context: AccountContext, message: EngineMessage, strings: PresentationStrings, nameDisplayOrder: PresentationPersonNameOrder) -> String? {
+    var authorTitle: String?
+    if let author = message.author, case .user = author {
+        if let peer = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = peer.info {
+            if let channel = message.peers[message.id.peerId] as? TelegramChannel, case let .broadcast(info) = channel.info, message.author?.id != channel.id, info.flags.contains(.messagesShouldHaveProfiles) {
+            } else {
+                authorTitle = author.displayTitle(strings: strings, displayOrder: nameDisplayOrder)
+            }
+        } else if let forwardInfo = message.forwardInfo, forwardInfo.sourceMessageId?.peerId.namespace == Namespaces.Peer.CloudChannel {
+            authorTitle = forwardInfo.authorSignature
+        }
+    } else {
+        if let peer = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = peer.info {
+            if let channel = message.peers[message.id.peerId] as? TelegramChannel, case let .broadcast(info) = channel.info, message.author?.id != channel.id, info.flags.contains(.messagesShouldHaveProfiles) {
+            } else {
+                for attribute in message.attributes {
+                    if let attribute = attribute as? AuthorSignatureMessageAttribute {
+                        authorTitle = attribute.signature
+                        break
+                    }
+                }
+            }
+        }
+        
+        if message.id.peerId != context.account.peerId {
+            for attribute in message.attributes {
+                if let attribute = attribute as? SourceReferenceMessageAttribute {
+                    if let forwardInfo = message.forwardInfo {
+                        if forwardInfo.author?.id == attribute.messageId.peerId {
+                            if authorTitle == nil {
+                                authorTitle = forwardInfo.authorSignature
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    
+    if authorTitle == nil {
+        for attribute in message.attributes {
+            if let attribute = attribute as? InlineBusinessBotMessageAttribute {
+                if let title = attribute.title {
+                    authorTitle = title
+                } else if let peerId = attribute.peerId, let peer = message.peers[peerId] {
+                    authorTitle = peer.debugDisplayTitle
+                }
+            }
+        }
+    }
+    return authorTitle
+}
+
+public func stringForMessageTimestampStatus(
+    context: AccountContext,
+    message: EngineMessage,
+    dateTimeFormat: PresentationDateTimeFormat,
+    nameDisplayOrder: PresentationPersonNameOrder,
+    strings: PresentationStrings,
+    format: MessageTimestampStatusFormat = .regular,
+    associatedData: ChatMessageItemAssociatedData,
+    ignoreAuthor: Bool = false
+) -> String {
     if let adAttribute = message.adAttribute {
         switch adAttribute.messageType {
         case .sponsored:
@@ -72,17 +136,25 @@ public func stringForMessageTimestampStatus(accountPeerId: PeerId, message: Mess
         }
     }
     
+    var format = format
     var timestamp: Int32
+    var isFullEditedDate = false
     if let scheduleTime = message.scheduleTime {
         timestamp = scheduleTime
     } else {
-        timestamp = message.timestamp
+        if let useEditedTimestamp = context.getAppConfigValue("message_primary_edited_date") as? Bool, useEditedTimestamp, let editedTimestamp = message.editedTime {
+            timestamp = editedTimestamp
+            format = .full
+            isFullEditedDate = true
+        } else {
+            timestamp = message.timestamp
+        }
     }
     
     var displayFullDate = false
     if case .full = format, timestamp > 100000 {
         displayFullDate = true
-    } else if let forwardInfo = message.forwardInfo, message.id.peerId == accountPeerId {
+    } else if let forwardInfo = message.forwardInfo, message.id.peerId == context.account.peerId, !associatedData.isForwardOptionsPreview {
         displayFullDate = true
         timestamp = forwardInfo.date
     }
@@ -141,68 +213,34 @@ public func stringForMessageTimestampStatus(accountPeerId: PeerId, message: Mess
         localtime_r(&now, &timeinfoNow)
         
         if timeinfo.tm_year == timeinfoNow.tm_year {
-            if format != .full, timeinfo.tm_yday == timeinfoNow.tm_yday {
-                dayText = strings.Weekday_Today
+            if format != .full || isFullEditedDate, timeinfo.tm_yday == timeinfoNow.tm_yday {
+                if isFullEditedDate {
+                    dayText = ""
+                } else {
+                    dayText = strings.Weekday_Today
+                }
             } else {
                 dayText = strings.Date_ChatDateHeader(monthAtIndex(Int(timeinfo.tm_mon), strings: strings), "\(timeinfo.tm_mday)").string
             }
         } else {
             dayText = strings.Date_ChatDateHeaderYear(monthAtIndex(Int(timeinfo.tm_mon), strings: strings), "\(timeinfo.tm_mday)", "\(1900 + timeinfo.tm_year)").string
         }
-        dateText = strings.Message_FullDateFormat(dayText, stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)).string
+        if isFullEditedDate {
+            if dayText.isEmpty {
+                dateText = strings.Message_EditTodayFullDateFormat(stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)).string
+            } else {
+                dateText = strings.Message_EditFullDateFormat(dayText, stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)).string
+            }
+        } else {
+            dateText = strings.Message_FullDateFormat(dayText, stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)).string
+        }
     } else if let forwardInfo = message.forwardInfo, forwardInfo.flags.contains(.isImported) {
         dateText = strings.Message_ImportedDateFormat(dateStringForDay(strings: strings, dateTimeFormat: dateTimeFormat, timestamp: forwardInfo.date), stringForMessageTimestamp(timestamp: forwardInfo.date, dateTimeFormat: dateTimeFormat), dateText).string
     }
     
-    var authorTitle: String?
-    if let author = message.author as? TelegramUser {
-        if let peer = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = peer.info {
-            if let channel = message.peers[message.id.peerId] as? TelegramChannel, case let .broadcast(info) = channel.info, message.author?.id != channel.id, info.flags.contains(.messagesShouldHaveProfiles) {
-            } else {
-                authorTitle = EnginePeer(author).displayTitle(strings: strings, displayOrder: nameDisplayOrder)
-            }
-        } else if let forwardInfo = message.forwardInfo, forwardInfo.sourceMessageId?.peerId.namespace == Namespaces.Peer.CloudChannel {
-            authorTitle = forwardInfo.authorSignature
-        }
-    } else {
-        if let peer = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = peer.info {
-            if let channel = message.peers[message.id.peerId] as? TelegramChannel, case let .broadcast(info) = channel.info, message.author?.id != channel.id, info.flags.contains(.messagesShouldHaveProfiles) {
-            } else {
-                for attribute in message.attributes {
-                    if let attribute = attribute as? AuthorSignatureMessageAttribute {
-                        authorTitle = attribute.signature
-                        break
-                    }
-                }
-            }
-        }
-        
-        if message.id.peerId != accountPeerId {
-            for attribute in message.attributes {
-                if let attribute = attribute as? SourceReferenceMessageAttribute {
-                    if let forwardInfo = message.forwardInfo {
-                        if forwardInfo.author?.id == attribute.messageId.peerId {
-                            if authorTitle == nil {
-                                authorTitle = forwardInfo.authorSignature
-                            }
-                        }
-                    }
-                    break
-                }
-            }
-        }
-    }
-    
-    if authorTitle == nil {
-        for attribute in message.attributes {
-            if let attribute = attribute as? InlineBusinessBotMessageAttribute {
-                if let title = attribute.title {
-                    authorTitle = title
-                } else if let peerId = attribute.peerId, let peer = message.peers[peerId] {
-                    authorTitle = peer.debugDisplayTitle
-                }
-            }
-        }
+    var authorTitle = messageTimestampStatusAuthorTitle(context: context, message: message, strings: strings, nameDisplayOrder: nameDisplayOrder)
+    if (Namespaces.Message.allEphemeral.contains(message.id.namespace) || Namespaces.Message.allWelcomeMessages.contains(message.id.namespace)), let channel = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = channel.info {
+        authorTitle = nil
     }
     
     if let subject = associatedData.subject, case let .messageOptions(_, _, info) = subject, case .forward = info {

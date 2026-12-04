@@ -12,7 +12,6 @@ swift_library(
     deps = [
         "//submodules/AsyncDisplayKit:AsyncDisplayKit",
         "//submodules/Display:Display",
-        "//submodules/Postbox:Postbox",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/ComponentFlow:ComponentFlow",
@@ -27,6 +26,7 @@ swift_library(
         "//submodules/PresentationDataUtils:PresentationDataUtils",
         "//submodules/TelegramUI/Components/EmojiStatusComponent",
         "//submodules/ContextUI",
+        "//submodules/TelegramUI/Components/ChatEntityKeyboardInputNode",
         "//submodules/UndoUI",
         "//submodules/AnimatedStickerNode",
         "//submodules/TelegramAnimatedStickerNode",

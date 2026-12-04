@@ -108,7 +108,7 @@ public func renderAttachAppIcon(iconImage: UIImage?) -> UIImage? {
 
 let colorRed = UIColor(rgb: 0xFF453A)
 let colorGreen = UIColor(rgb: 0x34C759)
-let colorBlue = UIColor(rgb: 0x0079ff)
+let colorBlue = UIColor(rgb: 0x0a84ff)
 let colorLightBlue = UIColor(rgb: 0x32ADE6)
 let colorTeal = UIColor(rgb: 0x00c7be)
 let colorOrange = UIColor(rgb: 0xFF9F0A)
@@ -120,6 +120,7 @@ public struct PresentationResourcesSettings {
     public static let proxy = renderSettingsIcon(name: "Item List/Icons/Proxy", backgroundColors: [colorGreen])
     public static let savedMessages = renderSettingsIcon(name: "Item List/Icons/SavedMessages", backgroundColors: [colorBlue])
     public static let recentCalls = renderSettingsIcon(name: "Item List/Icons/Phone", backgroundColors: [colorGreen])
+    public static let contacts = renderSettingsIcon(name: "Item List/Icons/Members", backgroundColors: [colorViolet])
     public static let devices = renderSettingsIcon(name: "Item List/Icons/Devices", backgroundColors: [colorOrange])
     public static let chatFolders = renderSettingsIcon(name: "Item List/Icons/Folder", backgroundColors: [colorLightBlue])
     public static let stickers = renderSettingsIcon(name: "Item List/Icons/Sticker", backgroundColors: [colorOrange])
@@ -131,6 +132,10 @@ public struct PresentationResourcesSettings {
     public static let powerSaving = renderSettingsIcon(name: "Item List/Icons/PowerSaving", backgroundColors: [colorOrange])
     public static let business = renderSettingsIcon(name: "Item List/Icons/Business", backgroundColors: [UIColor(rgb: 0xA95CE3), UIColor(rgb: 0xF16B80)])
     public static let myProfile = renderSettingsIcon(name: "Item List/Icons/Profile", backgroundColors: [colorRed])
+    
+    public static let birthday = renderSettingsIcon(name: "Item List/Icons/Cake", backgroundColors: [colorBlue])
+    public static let aiTools = renderSettingsIcon(name: "Item List/Icons/AITools", backgroundColors: [colorPurple])
+    public static let yourColor = renderSettingsIcon(name: "Item List/Icons/Brush", backgroundColors: [colorLightBlue])
     
     public static let storageUsage = renderSettingsIcon(name: "Item List/Icons/Pie", backgroundColors: [colorOrange])
     public static let dataUsage = renderSettingsIcon(name: "Item List/Icons/Stats", backgroundColors: [colorPurple])
@@ -212,49 +217,11 @@ public struct PresentationResourcesSettings {
         context.restoreGState()
     })
     
-    public static let ton = renderSettingsIcon(name: "Ads/TonAbout", backgroundColors: [UIColor(rgb: 0x32ade6)])
+    public static let ton = renderSettingsIcon(name: "Item List/Icons/Gram", backgroundColors: [colorBlue])
+    public static let gramEarnings = renderSettingsIcon(name: "Item List/Icons/Earnings", backgroundColors: [colorBlue])
     
-//    generateImage(CGSize(width: 30.0, height: 30.0), contextGenerator: { size, context in
-//        let bounds = CGRect(origin: CGPoint(), size: size)
-//        context.clear(bounds)
-//        
-//        context.setFillColor(UIColor(rgb: 0x32ade6).cgColor)
-//        context.fill(bounds)
-//        
-//        if let gradientImage, let cgImage = gradientImage.cgImage {
-//            context.saveGState()
-//            context.setBlendMode(.plusLighter)
-//            context.draw(cgImage, in: CGRect(origin: .zero, size: size))
-//            context.restoreGState()
-//        }
-//        
-//        if let backdropImage, let cgImage = backdropImage.cgImage {
-//            context.saveGState()
-//            context.setBlendMode(.overlay)
-//            context.draw(cgImage, in: CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: size))
-//            context.restoreGState()
-//        }
-//        
-//        context.setBlendMode(.normal)
-//        
-//        if let image = generateTintedImage(image: UIImage(bundleImageName: "Ads/TonAbout"), color: UIColor(rgb: 0xffffff)), let cgImage = image.cgImage {
-//            context.draw(cgImage, in: CGRect(origin: CGPoint(x: floorToScreenPixels((bounds.width - image.size.width) / 2.0), y: floorToScreenPixels((bounds.height - image.size.height) / 2.0)), size: image.size))
-//        }
-//        
-//        let outerPath = UIBezierPath(rect: CGRect(origin: .zero, size: size))
-//        let innerPath = UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 8.0)
-//        outerPath.append(innerPath)
-//
-//        context.saveGState()
-//        outerPath.usesEvenOddFillRule = true
-//        context.addPath(outerPath.cgPath)
-//        context.clip(using: .evenOdd)
-//
-//        context.setBlendMode(.clear)
-//        context.fill(CGRect(origin: .zero, size: size))
-//        context.restoreGState()
-//    })
-    
+    public static let money = UIImage(bundleImageName: "Settings/Gram")
+ 
     public static let stars = generateImage(CGSize(width: 30.0, height: 30.0), contextGenerator: { size, context in
         let bounds = CGRect(origin: CGPoint(), size: size)
         context.clear(bounds)
@@ -378,6 +345,8 @@ public struct PresentationResourcesSettings {
     public static let autoTranslate = renderSettingsIcon(name: "Item List/Icons/Translation", backgroundColors: [colorPurple])
     public static let emojiStatus = renderSettingsIcon(name: "Item List/Icons/Status", backgroundColors: [colorBlue])
     public static let location = renderSettingsIcon(name: "Item List/Icons/Location", backgroundColors: [colorLightBlue])
+    public static let camera = renderSettingsIcon(name: "Item List/Icons/Video", backgroundColors: [colorGreen])
+    public static let microphone = renderSettingsIcon(name: "Item List/Icons/Microphone", backgroundColors: [colorOrange])
     public static let groupRequests = renderAttachAppIcon(iconImage: UIImage(bundleImageName: "Chat/Info/GroupRequestsIcon"))
     
     public static let calls = renderSettingsIcon(name: "Item List/Icons/Phone", backgroundColors: [colorOrange])
@@ -388,4 +357,6 @@ public struct PresentationResourcesSettings {
     public static let voices = renderSettingsIcon(name: "Item List/Icons/Microphone", backgroundColors: [colorPurple])
     public static let upload = renderSettingsIcon(name: "Item List/Icons/Upload", backgroundColors: [colorBlue])
     public static let download = renderSettingsIcon(name: "Item List/Icons/Download", backgroundColors: [colorGreen])
+    
+    public static let welcome = renderSettingsIcon(name: "Item List/Icons/Hand", backgroundColors: [colorViolet])
 }

@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import AsyncDisplayKit
 import Display
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import Photos
@@ -25,12 +24,14 @@ import TextNodeWithEntities
 import AnimationCache
 import MultiAnimationRenderer
 import Pasteboard
+import ChatRichTextEditorComposer
 import Speak
 import TranslateUI
 import TelegramNotices
 import SolidRoundedButtonNode
 import UrlHandling
 import GlassControls
+import ContextUI
 import ComponentFlow
 import ComponentDisplayAdapters
 import EdgeEffect
@@ -49,7 +50,7 @@ private let cloudFetchIcon = generateTintedImage(image: UIImage(bundleImageName:
 
 enum ChatItemGalleryFooterContent: Equatable {
     case info
-    case fetch(status: MediaResourceStatus, seekable: Bool)
+    case fetch(status: EngineMediaResource.FetchStatus, seekable: Bool)
     case playback(paused: Bool, seekable: Bool)
     
     static func ==(lhs: ChatItemGalleryFooterContent, rhs: ChatItemGalleryFooterContent) -> Bool {
@@ -80,11 +81,11 @@ enum ChatItemGalleryFooterContentTapAction {
     case none
     case url(url: String, concealed: Bool)
     case textMention(String)
-    case peerMention(PeerId, String)
+    case peerMention(EnginePeer.Id, String)
     case botCommand(String)
     case hashtag(String?, String)
     case instantPage
-    case call(PeerId)
+    case call(EnginePeer.Id)
     case openMessage
     case ignore
 }
@@ -169,8 +170,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
     
     private var currentMessageText: NSAttributedString?
     
-    private var currentMessage: Message?
-    private var currentWebPageAndMedia: (TelegramMediaWebpage, Media)?
+    private var currentMessage: EngineRawMessage?
+    private var currentWebPageAndMedia: (TelegramMediaWebpage, EngineRawMedia)?
     private var mediaSubject: GalleryMediaSubject?
     private let messageContextDisposable = MetaDisposable()
     
@@ -208,7 +209,10 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
     private var currentSpeechHolder: SpeechSynthesizerHolder?
     
     var performAction: ((GalleryControllerInteractionTapAction) -> Void)?
-    var openActionOptions: ((GalleryControllerInteractionTapAction, Message) -> Void)?
+    var openActionOptions: ((GalleryControllerInteractionTapAction, EngineRawMessage) -> Void)?
+    /// The long-pressed caption entity's centre, in window coordinates, set just before `openActionOptions`;
+    /// `GalleryController` takes it (once) to anchor the entity's menu.
+    var pendingActionOptionsLocation: CGPoint?
     
     private var isAd: Bool {
         if self.currentMessage?.adAttribute != nil {
@@ -266,6 +270,20 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                         }
                         self.statusNode.transitionToState(statusState, completion: {})
                         self.statusButtonNode.isUserInteractionEnabled = statusState != .none
+                        // VoiceOver: the button exists only while it does something: cancel a download in progress, or
+                        // start one (a cloud icon). With nothing shown it is not an element.
+                        switch status {
+                        case .Fetching:
+                            self.statusButtonNode.isAccessibilityElement = true
+                            self.statusButtonNode.accessibilityLabel = self.strings.Common_Cancel
+                        case .Remote, .Paused:
+                            self.statusButtonNode.isAccessibilityElement = statusState != .none
+                            self.statusButtonNode.accessibilityLabel = self.strings.WebBrowser_Download_Download
+                        case .Local:
+                            self.statusButtonNode.isAccessibilityElement = false
+                            self.statusButtonNode.accessibilityLabel = nil
+                        }
+                        self.statusButtonNode.accessibilityTraits = .button
                     case let .playback(paused, seekable):
                         self.currentIsPaused = paused
                         
@@ -424,6 +442,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         self.playPauseIconNode = PlayPauseIconNode()
         
         self.statusButtonNode = HighlightTrackingButtonNode()
+        // VoiceOver: an element only while it cancels or starts a download (`content`).
+        self.statusButtonNode.isAccessibilityElement = false
         self.statusNode = RadialStatusNode(backgroundNodeColor: .clear)
         self.statusNode.isUserInteractionEnabled = false
         
@@ -456,6 +476,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         }
         self.textNode.longTapAttributeAction = { [weak self] attributes, index in
             if let strongSelf = self, let action = strongSelf.actionForAttributes(attributes, index), let message = strongSelf.currentMessage {
+                strongSelf.pendingActionOptionsLocation = strongSelf.actionOptionsLocation(attributes: attributes, index: index)
                 strongSelf.openActionOptions?(action, message)
             } else {
                 
@@ -500,7 +521,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                 let theme = defaultDarkPresentationTheme
                 let updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>) = (self.context.sharedContext.currentPresentationData.with({ $0 }).withUpdated(theme: theme), self.context.sharedContext.presentationData |> map { $0.withUpdated(theme: theme) })
                 
-                let shareController = self.context.sharedContext.makeShareController(context: self.context, params: ShareControllerParams(subject: .text(text.string), externalShare: true, immediateExternalShare: false, updatedPresentationData: updatedPresentationData))
+                let shareController = self.context.sharedContext.makeShareScreen(context: self.context, params: ShareControllerParams(subject: .text(text.string), externalShare: true, updatedPresentationData: updatedPresentationData))
 
                 self.controllerInteraction?.presentController(shareController, nil)
             case .lookup:
@@ -511,7 +532,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     window.rootViewController?.present(controller, animated: true)
                 }
             case .speak:
-                if let speechHolder = speakText(context: self.context, text: text.string) {
+                if let speechHolder = speakText(text: text.string) {
                     speechHolder.completion = { [weak self, weak speechHolder] in
                         guard let self else {
                             return
@@ -547,34 +568,42 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     let (_, language) = canTranslateText(context: self.context, text: text.string, showTranslate: translationSettings.showTranslate, showTranslateIfTopical: showTranslateIfTopical, ignoredLanguages: translationSettings.ignoredLanguages)
                     
                     let _ = ApplicationSpecificNotice.incrementTranslationSuggestion(accountManager: self.context.sharedContext.accountManager, timestamp: Int32(Date().timeIntervalSince1970)).start()
-                    
-                    let translateController = TranslateScreen(context: self.context, forceTheme: defaultDarkPresentationTheme, text: text.string, canCopy: true, fromLanguage: language, ignoredLanguages: translationSettings.ignoredLanguages)
-                    translateController.pushController = { [weak self] c in
+
+                    Task { @MainActor [weak self] in
                         guard let self else {
                             return
                         }
-                        self.controllerInteraction?.pushController(c)
+                        let translateController = await self.context.sharedContext.makeTextProcessingScreen(
+                            context: self.context,
+                            theme: defaultDarkPresentationTheme,
+                            mode: .translate(fromLanguage: language, applyResult: nil),
+                            inputText: .plain(text: text.string, entities: []),
+                            copyResult: { [weak self] text in
+                                guard let self else {
+                                    return
+                                }
+                                storeComposedRichMessageInPasteboard(text)
+                                let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+                                let undoController = UndoOverlayController(presentationData: presentationData, content: .copy(text: presentationData.strings.Conversation_TextCopied), elevatedLayout: true, animateInAsReplacement: false, appearance: UndoOverlayController.Appearance(isBlurred: true), action: { _ in true })
+                                self.controllerInteraction?.presentController(undoController, nil)
+                            },
+                            translateChat: nil
+                        )
+
+                        //self.actionSheet = translateController
+                        //view.updateIsProgressPaused()
+
+                        /*translateController.wasDismissed = { [weak self, weak view] in
+                            guard let self, let view else {
+                                return
+                            }
+                            self.actionSheet = nil
+                            view.updateIsProgressPaused()
+                        }*/
+
+                        //component.controller()?.present(translateController, in: .window(.root))
+                        self.controllerInteraction?.presentController(translateController, nil)
                     }
-                    translateController.presentController = { [weak self] c in
-                        guard let self else {
-                            return
-                        }
-                        self.controllerInteraction?.presentController(c, nil)
-                    }
-                    
-                    //self.actionSheet = translateController
-                    //view.updateIsProgressPaused()
-                    
-                    /*translateController.wasDismissed = { [weak self, weak view] in
-                        guard let self, let view else {
-                            return
-                        }
-                        self.actionSheet = nil
-                        view.updateIsProgressPaused()
-                    }*/
-                    
-                    //component.controller()?.present(translateController, in: .window(.root))
-                    self.controllerInteraction?.presentController(translateController, nil)
                 })
             case .quote:
                 break
@@ -676,6 +705,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         super.didLoad()
         self.scrollNode.view.delegate = self.wrappedScrollViewDelegate
         self.scrollNode.view.showsVerticalScrollIndicator = false
+        self.scrollNode.view.scrollsToTop = false
         
         let backwardLongPressGestureRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(self.seekBackwardLongPress(_:)))
         backwardLongPressGestureRecognizer.minimumPressDuration = 0.3
@@ -784,6 +814,27 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         return result
     }
     
+    private func actionOptionsLocation(attributes: [NSAttributedString.Key: Any], index: Int) -> CGPoint {
+        let names = [
+            TelegramTextAttributes.URL,
+            TelegramTextAttributes.PeerMention,
+            TelegramTextAttributes.PeerTextMention,
+            TelegramTextAttributes.BotCommand,
+            TelegramTextAttributes.Hashtag,
+            TelegramTextAttributes.Timecode
+        ]
+        for name in names where attributes[NSAttributedString.Key(rawValue: name)] != nil {
+            if let rects = self.textNode.attributeRects(name: name, at: index), var rect = rects.first {
+                for other in rects.dropFirst() {
+                    rect = rect.union(other)
+                }
+                return self.textNode.view.convert(CGPoint(x: rect.midX, y: rect.midY), to: nil)
+            }
+        }
+        let bounds = self.textNode.bounds
+        return self.textNode.view.convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
+    }
+    
     private func actionForAttributes(_ attributes: [NSAttributedString.Key: Any], _ index: Int) -> GalleryControllerInteractionTapAction? {
         if let url = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.URL)] as? String {
             var concealed = true
@@ -846,7 +897,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         }
     }
     
-    func setMessage(_ message: Message, mediaSubject: GalleryMediaSubject? = nil, displayInfo: Bool = true, translateToLanguage: String? = nil, peerIsCopyProtected: Bool = false, displayPictureInPictureButton: Bool = false, settingsButtonState: SettingsButtonState? = nil, displayTextRecognitionButton: Bool = false, displayStickersButton: Bool = false, animated: Bool = false) {
+    func setMessage(_ message: EngineRawMessage, mediaSubject: GalleryMediaSubject? = nil, displayInfo: Bool = true, translateToLanguage: String? = nil, peerIsCopyProtected: Bool = false, displayPictureInPictureButton: Bool = false, settingsButtonState: SettingsButtonState? = nil, displayTextRecognitionButton: Bool = false, displayStickersButton: Bool = false, animated: Bool = false) {
         self.currentMessage = message
         self.mediaSubject = mediaSubject
         
@@ -861,7 +912,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         var canEdit = false
         var isImage = false
         var isVideo = false
-        for media in message.media {
+        for media in message.effectiveMedia {
             if media is TelegramMediaImage {
                 canEdit = true
                 isImage = true
@@ -1141,7 +1192,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         }
     }
     
-    func setWebPage(_ webPage: TelegramMediaWebpage, media: Media) {
+    func setWebPage(_ webPage: TelegramMediaWebpage, media: EngineRawMedia) {
         self.currentWebPageAndMedia = (webPage, media)
     }
     
@@ -1189,17 +1240,27 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
             buttonPanelInsets.left += 18.0
             buttonPanelInsets.right += 18.0
         }
+        // Beside a side strip (iPhone Duo) the buttons keep to the band between the side insets: in folded
+        // landscape-left the strip's status block sits at the bottom, level with them. Equal side insets keep the
+        // screen-wide panel.
+        let stripInsets: (left: CGFloat, right: CGFloat) = leftInset != rightInset ? (leftInset, rightInset) : (0.0, 0.0)
+        buttonPanelInsets.left += stripInsets.left
+        buttonPanelInsets.right += stripInsets.right
+        let buttonsCenterX = stripInsets.left + (width - stripInsets.left - stripInsets.right) / 2.0
         
         var needsShadow = false
         if !self.textNode.isHidden {
             var textFrame = CGRect()
             var visibleTextHeight: CGFloat = 0.0
             
-            let sideInset: CGFloat = 16.0 + leftInset
+            // An expanded caption can rise to the top of the screen, so it keeps clear of iPhone Duo's side strip,
+            // which the buttons at the bottom span.
+            let captionInsets = self.screenSideInsets ?? (leftInset, rightInset)
+            let sideInset: CGFloat = 16.0 + captionInsets.left
             let topInset: CGFloat = 8.0
             let textBottomInset: CGFloat = 8.0 + 14.0
             
-            let constrainSize = CGSize(width: width - sideInset * 2.0, height: CGFloat.greatestFiniteMagnitude)
+            let constrainSize = CGSize(width: width - 16.0 * 2.0 - captionInsets.left - captionInsets.right, height: CGFloat.greatestFiniteMagnitude)
             let textSize = self.textNode.updateLayout(constrainSize)
             
             var textOffset: CGFloat = 0.0
@@ -1335,7 +1396,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             return
                         }
                         self.actionButtonPressed()
-                    }
+                    },
+                    accessibilityLabel: self.strings.Gallery_VoiceOver_Share
                 ))
             }
             if buttonsState.displayPictureInPictureButton {
@@ -1347,7 +1409,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             return
                         }
                         self.pipButtonPressed()
-                    }
+                    },
+                    accessibilityLabel: self.strings.Gallery_VoiceOver_PictureInPicture
                 ))
             }
             if let settingsButtonState = buttonsState.settingsButtonState {
@@ -1357,17 +1420,18 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                         speed: settingsButtonState.speed,
                         quality: settingsButtonState.quality,
                         isOpen: false
-                    ))),
+                    )), insets: .zero),
                     action: { [weak self] in
                         guard let self, let buttonPanelView = self.buttonPanel.view as? GlassControlPanelComponent.View else {
                             return
                         }
-                        if let centerItemView = buttonPanelView.centerItemView, let itemView = centerItemView.itemView(id: AnyHashable("settings")) {
-                            self.settingsButtonPressed(sourceView: itemView)
-                        } else if let rightItemView = buttonPanelView.rightItemView, let itemView = rightItemView.itemView(id: AnyHashable("settings")) {
-                            self.settingsButtonPressed(sourceView: itemView)
+                        if let centerItemView = buttonPanelView.centerItemView, centerItemView.itemView(id: AnyHashable("settings")) != nil {
+                            self.settingsButtonPressed(sourceView: centerItemView.menuSourceView)
+                        } else if let rightItemView = buttonPanelView.rightItemView, rightItemView.itemView(id: AnyHashable("settings")) != nil {
+                            self.settingsButtonPressed(sourceView: rightItemView.menuSourceView)
                         }
-                    }
+                    },
+                    accessibilityLabel: self.strings.VoiceOver_Gallery_VideoSettings
                 ))
             }
             if buttonsState.displayEditButton {
@@ -1379,7 +1443,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             return
                         }
                         self.editButtonPressed()
-                    }
+                    },
+                    accessibilityLabel: self.strings.Gallery_VoiceOver_Edit
                 ))
             }
             if buttonsState.displayTextRecognitionButton {
@@ -1391,7 +1456,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             return
                         }
                         self.textRecognitionButtonPressed()
-                    }
+                    },
+                    accessibilityLabel: self.strings.VoiceOver_Gallery_TextRecognition
                 ))
             }
             if buttonsState.displayStickersButton {
@@ -1403,7 +1469,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             return
                         }
                         self.stickersButtonPressed()
-                    }
+                    },
+                    accessibilityLabel: self.strings.Gallery_VoiceOver_Stickers
                 ))
             }
             if buttonsState.displayFullscreenButton && !metrics.isTablet {
@@ -1415,7 +1482,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             return
                         }
                         self.fullscreenButtonPressed()
-                    }
+                    },
+                    accessibilityLabel: self.strings.Gallery_VoiceOver_Fullscreen
                 ))
             }
             if buttonsState.displayDeleteButton {
@@ -1427,7 +1495,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             return
                         }
                         self.deleteButtonPressed()
-                    }
+                    },
+                    accessibilityLabel: self.strings.Gallery_VoiceOver_Delete
                 ))
             }
         }
@@ -1467,19 +1536,23 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         }
 
         if let image = self.backwardButton.backgroundIconNode.image {
-            self.backwardButton.frame = CGRect(origin: CGPoint(x: floor((width - image.size.width) / 2.0) - 66.0, y: panelHeight - buttonPanelInsets.bottom - 44.0 + floorToScreenPixels((44.0 - image.size.height) * 0.5)), size: image.size)
+            self.backwardButton.frame = CGRect(origin: CGPoint(x: floor(buttonsCenterX - image.size.width / 2.0) - 66.0, y: panelHeight - buttonPanelInsets.bottom - 44.0 + floorToScreenPixels((44.0 - image.size.height) * 0.5)), size: image.size)
         }
         if let image = self.forwardButton.backgroundIconNode.image {
-            self.forwardButton.frame = CGRect(origin: CGPoint(x: floor((width - image.size.width) / 2.0) + 66.0, y: panelHeight - buttonPanelInsets.bottom - 44.0 + floorToScreenPixels((44.0 - image.size.height) * 0.5)), size: image.size)
+            self.forwardButton.frame = CGRect(origin: CGPoint(x: floor(buttonsCenterX - image.size.width / 2.0) + 66.0, y: panelHeight - buttonPanelInsets.bottom - 44.0 + floorToScreenPixels((44.0 - image.size.height) * 0.5)), size: image.size)
         }
         
-        self.playbackControlButton.frame = CGRect(origin: CGPoint(x: floor((width - 44.0) / 2.0), y: panelHeight - buttonPanelInsets.bottom - 44.0 + floorToScreenPixels((44.0 - 44.0) * 0.5)), size: CGSize(width: 44.0, height: 44.0))
+        self.playbackControlButton.frame = CGRect(origin: CGPoint(x: floor(buttonsCenterX - 22.0), y: panelHeight - buttonPanelInsets.bottom - 44.0 + floorToScreenPixels((44.0 - 44.0) * 0.5)), size: CGSize(width: 44.0, height: 44.0))
         self.playPauseIconNode.frame = self.playbackControlButton.bounds.offsetBy(dx: 2.0, dy: -2.0)
         
+        // In the playback button's place: centred in the band beside a side strip (iPhone Duo), like the buttons.
         let statusSize = CGSize(width: 28.0, height: 28.0)
-        transition.updateFrame(node: self.statusNode, frame: CGRect(origin: CGPoint(x: floor((width - statusSize.width) / 2.0), y: panelHeight - bottomInset - statusSize.height - 8.0), size: statusSize))
+        transition.updateFrame(node: self.statusNode, frame: CGRect(origin: CGPoint(x: floor(buttonsCenterX - statusSize.width / 2.0), y: panelHeight - bottomInset - statusSize.height - 8.0), size: statusSize))
         
-        self.statusButtonNode.frame = CGRect(origin: CGPoint(x: floor((width - 44.0) / 2.0), y: panelHeight - bottomInset - 44.0), size: CGSize(width: 44.0, height: 44.0))
+        self.statusButtonNode.frame = CGRect(origin: CGPoint(x: floor(buttonsCenterX - 22.0), y: panelHeight - bottomInset - 44.0), size: CGSize(width: 44.0, height: 44.0))
+        // VoiceOver: an element only while it shows a cancel or download icon (`content`); ASControlNode turns any
+        // interactive control into an element, which left an empty one here.
+        self.statusButtonNode.isAccessibilityElement = !self.statusButtonNode.isHidden && self.statusButtonNode.isUserInteractionEnabled && self.statusButtonNode.accessibilityLabel != nil
         
         if let (videoFramePreviewNode, videoFrameTextNode) = self.videoFramePreviewNode {
             let intrinsicImageSize = videoFramePreviewNode.image?.size ?? CGSize(width: 320.0, height: 240.0)
@@ -1586,10 +1659,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     } else {
                         strongSelf.interacting?(true)
                         
-                        var presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
-                        if !presentationData.theme.overallDarkAppearance {
-                            presentationData = presentationData.withUpdated(theme: defaultDarkColorPresentationTheme)
-                        }
+                        let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: defaultDarkColorPresentationTheme)
                         
                         var generalMessageContentKind: MessageContentKind?
                         for message in messages {
@@ -1624,48 +1694,72 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             }
                         }
                     
-                        let actionSheet = ActionSheetController(presentationData: presentationData)
-                        actionSheet.dismissed = { [weak self] _ in
-                            self?.interacting?(false)
-                        }
-                        let items: [ActionSheetItem] = [
-                            ActionSheetButtonItem(title: singleText, color: .destructive, action: { [weak actionSheet] in
-                                actionSheet?.dismissAnimated()
-                                deleteAction([EngineMessage(currentMessage)])
-                            }),
-                            ActionSheetButtonItem(title: multipleText, color: .destructive, action: { [weak actionSheet] in
-                                actionSheet?.dismissAnimated()
-                                deleteAction(messages)
-                            })
-                        ]
-                    
-                        actionSheet.setItemGroups([
-                            ActionSheetItemGroup(items: items),
-                            ActionSheetItemGroup(items: [
-                                ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
+                        let items: [ContextMenuItem] = [
+                            .action(ContextMenuActionItem(text: singleText, textColor: .destructive, icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor)
+                            }, action: { c, _ in
+                                c?.dismiss(completion: {
+                                    deleteAction([EngineMessage(currentMessage)])
                                 })
-                            ])
-                        ])
-                        strongSelf.controllerInteraction?.presentController(actionSheet, nil)
+                            })),
+                            .action(ContextMenuActionItem(text: multipleText, textColor: .destructive, icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor)
+                            }, action: { c, _ in
+                                c?.dismiss(completion: {
+                                    deleteAction(messages)
+                                })
+                            }))
+                        ]
+                        strongSelf.presentDeleteContextMenu(items: items, presentationData: presentationData)
                     }
                 }
             })
         }
     }
 
+    private func buttonSourceView(id: String) -> UIView? {
+        guard let buttonPanelView = self.buttonPanel.view as? GlassControlPanelComponent.View else {
+            return nil
+        }
+        for groupView in [buttonPanelView.leftItemView, buttonPanelView.centerItemView, buttonPanelView.rightItemView] {
+            if let groupView, let itemView = groupView.itemView(id: AnyHashable(id)) {
+                return itemView
+            }
+        }
+        return buttonPanelView
+    }
+    
+    private func presentDeleteContextMenu(items: [ContextMenuItem], presentationData: PresentationData) {
+        self.presentButtonContextMenu(sourceId: "delete", items: items, presentationData: presentationData)
+    }
+    
+    private func presentButtonContextMenu(sourceId: String, items: [ContextMenuItem], presentationData: PresentationData, keepInteracting: (() -> Bool)? = nil) {
+        guard let controller = self.controllerInteraction?.controller(), let sourceView = self.buttonSourceView(id: sourceId) else {
+            self.interacting?(false)
+            return
+        }
+        let contextController = makeContextController(
+            presentationData: presentationData,
+            source: .reference(HeaderContextReferenceContentSource(controller: controller, sourceView: sourceView, actionsOnTop: true)),
+            items: .single(ContextController.Items(content: .list(items)))
+        )
+        contextController.dismissed = { [weak self] in
+            if let keepInteracting, keepInteracting() {
+                return
+            }
+            self?.interacting?(false)
+        }
+        controller.presentInGlobalOverlay(contextController)
+    }
+    
     private func commitDeleteMessages(_ messages: [EngineMessage], ask: Bool) {
         self.messageContextDisposable.set((self.context.sharedContext.chatAvailableMessageActions(engine: self.context.engine, accountPeerId: self.context.account.peerId, messageIds: Set(messages.map { $0.id }), keepUpdated: false) |> deliverOnMainQueue).start(next: { [weak self] actions in
-            if let strongSelf = self, let controllerInteration = strongSelf.controllerInteraction, !actions.options.isEmpty {
-                var presentationData = strongSelf.presentationData
-                if !presentationData.theme.overallDarkAppearance {
-                    presentationData = presentationData.withUpdated(theme: defaultDarkColorPresentationTheme)
-                }
-                let actionSheet = ActionSheetController(presentationData: presentationData)
-                var items: [ActionSheetItem] = []
+            if let strongSelf = self, let _ = strongSelf.controllerInteraction, !actions.options.isEmpty {
+                let presentationData = strongSelf.presentationData.withUpdated(theme: defaultDarkColorPresentationTheme)
+                var items: [ContextMenuItem] = []
                 var personalPeerName: String?
                 var isChannel = false
-                let peerId: PeerId = messages[0].id.peerId
+                let peerId: EnginePeer.Id = messages[0].id.peerId
                 if let user = messages[0].peers[messages[0].id.peerId] as? TelegramUser {
                     personalPeerName = EnginePeer(user).compactDisplayTitle
                 } else if let channel = messages[0].peers[messages[0].id.peerId] as? TelegramChannel, case .broadcast = channel.info {
@@ -1681,13 +1775,15 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     } else {
                         globalTitle = strongSelf.strings.Conversation_DeleteMessagesForEveryone
                     }
-                    items.append(ActionSheetButtonItem(title: globalTitle, color: .destructive, action: { [weak actionSheet] in
-                        actionSheet?.dismissAnimated()
+                    items.append(.action(ContextMenuActionItem(text: globalTitle, textColor: .destructive, icon: { theme in
+                        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor)
+                    }, action: { _, f in
+                        f(.default)
                         if let strongSelf = self {
                             let _ = strongSelf.context.engine.messages.deleteMessagesInteractively(messageIds: messages.map { $0.id }, type: .forEveryone).start()
                             strongSelf.controllerInteraction?.dismissController()
                         }
-                    }))
+                    })))
                 }
                 if actions.options.contains(.deleteLocally) {
                     var localOptionText = strongSelf.strings.Conversation_DeleteMessagesForMe
@@ -1696,28 +1792,22 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     } else if strongSelf.context.account.peerId == peerId {
                         localOptionText = strongSelf.strings.Conversation_Moderate_Delete
                     }
-                    items.append(ActionSheetButtonItem(title: localOptionText, color: .destructive, action: { [weak actionSheet] in
-                        actionSheet?.dismissAnimated()
+                    items.append(.action(ContextMenuActionItem(text: localOptionText, textColor: .destructive, icon: { theme in
+                        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor)
+                    }, action: { _, f in
+                        f(.default)
                         if let strongSelf = self {
                             let _ = strongSelf.context.engine.messages.deleteMessagesInteractively(messageIds: messages.map { $0.id }, type: .forLocalPeer).start()
                             strongSelf.controllerInteraction?.dismissController()
                         }
-                    }))
+                    })))
                 }
                 if !ask && items.count == 1 {
                     let _ = strongSelf.context.engine.messages.deleteMessagesInteractively(messageIds: messages.map { $0.id }, type: .forEveryone).start()
                     strongSelf.controllerInteraction?.dismissController()
                 } else if !items.isEmpty {
                     strongSelf.interacting?(true)
-                    actionSheet.dismissed = { [weak self] _ in
-                        self?.interacting?(false)
-                    }
-                    actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
-                        ActionSheetButtonItem(title: strongSelf.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                            actionSheet?.dismissAnimated()
-                        })
-                    ])])
-                    controllerInteration.presentController(actionSheet, nil)
+                    strongSelf.presentDeleteContextMenu(items: items, presentationData: presentationData)
                 }
             }
         }))
@@ -1743,7 +1833,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     for message in messages {
                         var currentKind = messageContentKind(contentSettings: strongSelf.context.currentContentSettings.with { $0 }, message: message, strings: presentationData.strings, nameDisplayOrder: presentationData.nameDisplayOrder, dateTimeFormat: presentationData.dateTimeFormat, accountPeerId: strongSelf.context.account.peerId)
                         if case .poll = currentKind, let poll = message.media.first(where: { $0 is TelegramMediaPoll }) as? TelegramMediaPoll {
-                            var media: Media?
+                            var media: EngineRawMedia?
                             switch strongSelf.mediaSubject {
                             case .pollDescription:
                                 media = poll.attachedMedia
@@ -1820,12 +1910,12 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                                     if availableOpenInOptions(context: strongSelf.context, item: item).count > 1 {
                                         preferredAction = .custom(action: ShareControllerAction(title: presentationData.strings.Conversation_FileOpenIn, action: { [weak self] in
                                             if let strongSelf = self {
-                                                let openInController = OpenInActionSheetController(context: strongSelf.context, forceTheme: defaultDarkColorPresentationTheme, item: item, additionalAction: nil, openUrl: { [weak self] url in
+                                                let openInController = OpenInOptionsScreen(context: strongSelf.context, forceTheme: defaultDarkColorPresentationTheme, item: item, additionalAction: nil, openUrl: { [weak self] url in
                                                     if let strongSelf = self {
                                                         strongSelf.context.sharedContext.openExternalUrl(context: strongSelf.context, urlContext: .generic, url: url, forceExternal: true, presentationData: presentationData, navigationController: nil, dismissInput: {})
                                                     }
                                                 })
-                                                strongSelf.controllerInteraction?.presentController(openInController, nil)
+                                                strongSelf.controllerInteraction?.pushController(openInController)
                                             }
                                         }))
                                     } else {
@@ -1905,7 +1995,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             }
                         }
                         
-                        let shareController = strongSelf.context.sharedContext.makeShareController(context: strongSelf.context, params: ShareControllerParams(subject: subject, preferredAction: preferredAction, externalShare: hasExternalShare, forceTheme: forceTheme, actionCompleted: { [weak self] in
+                        let shareController = strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: subject, preferredAction: preferredAction, externalShare: hasExternalShare, forceTheme: forceTheme, actionCompleted: { [weak self] in
                             if let strongSelf = self, let actionCompletionText = actionCompletionText {
                                 let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
                                 strongSelf.controllerInteraction?.presentController(UndoOverlayController(presentationData: presentationData, content: .mediaSaved(text: actionCompletionText), elevatedLayout: true, animateInAsReplacement: false, action: { _ in return true }), nil)
@@ -1975,7 +2065,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             }
                             self.controllerInteraction?.presentController(UndoOverlayController(presentationData: presentationData, content: .linkCopied(title: nil, text: text), elevatedLayout: true, animateInAsReplacement: false, action: { _ in return true }), nil)
                         }))
-                        strongSelf.controllerInteraction?.presentController(shareController, nil)
+                        strongSelf.context.sharedContext.mainWindow?.present(shareController, on: .root, blockInteraction: true)
                     } else {
                         var singleText = presentationData.strings.Media_ShareItem(1)
                         var multipleText = presentationData.strings.Media_ShareItem(Int32(messages.count))
@@ -1993,9 +2083,9 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             }
                         }
                         
-                        let shareAction: ([Message]) -> Void = { messages in
+                        let shareAction: ([EngineRawMessage]) -> Void = { messages in
                             if let strongSelf = self {
-                                let shareController = strongSelf.context.sharedContext.makeShareController(context: strongSelf.context, params: ShareControllerParams(subject: .messages(messages), preferredAction: preferredAction, forceTheme: forceTheme, actionCompleted: { [weak self] in
+                                let shareController = strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .messages(messages), preferredAction: preferredAction, forceTheme: forceTheme, actionCompleted: { [weak self] in
                                     if let strongSelf = self {
                                         let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
                                         strongSelf.controllerInteraction?.presentController(UndoOverlayController(presentationData: presentationData, content: .mediaSaved(text: presentationData.strings.Gallery_ImageSaved), elevatedLayout: true, animateInAsReplacement: false, action: { _ in return true }), nil)
@@ -2044,30 +2134,32 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                                         })
                                     }
                                 }))
-                                strongSelf.controllerInteraction?.presentController(shareController, nil)
+                                strongSelf.context.sharedContext.mainWindow?.present(shareController, on: .root, blockInteraction: true)
                             }
                         }
                         
-                        let actionSheet = ActionSheetController(presentationData: presentationData)
-                        let items: [ActionSheetItem] = [
-                            ActionSheetButtonItem(title: singleText, color: .accent, action: { [weak actionSheet] in
-                                actionSheet?.dismissAnimated()
-                                shareAction([currentMessage])
-                            }),
-                            ActionSheetButtonItem(title: multipleText, color: .accent, action: { [weak actionSheet] in
-                                actionSheet?.dismissAnimated()
-                                shareAction(messages.map { $0._asMessage() })
-                            })
-                        ]
-                        
-                        actionSheet.setItemGroups([ActionSheetItemGroup(items: items),
-                            ActionSheetItemGroup(items: [
-                                ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
+                        let shareSelected = Atomic<Bool>(value: false)
+                        let items: [ContextMenuItem] = [
+                            .action(ContextMenuActionItem(text: singleText, icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.contextMenu.primaryColor)
+                            }, action: { c, _ in
+                                let _ = shareSelected.swap(true)
+                                c?.dismiss(completion: {
+                                    shareAction([currentMessage])
                                 })
-                            ])
-                        ])
-                        strongSelf.controllerInteraction?.presentController(actionSheet, nil)
+                            })),
+                            .action(ContextMenuActionItem(text: multipleText, icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.contextMenu.primaryColor)
+                            }, action: { c, _ in
+                                let _ = shareSelected.swap(true)
+                                c?.dismiss(completion: {
+                                    shareAction(messages.map { $0._asMessage() })
+                                })
+                            }))
+                        ]
+                        strongSelf.presentButtonContextMenu(sourceId: "forward", items: items, presentationData: presentationData.withUpdated(theme: defaultDarkColorPresentationTheme), keepInteracting: {
+                            return shareSelected.with { $0 }
+                        })
                     }
                 }
             })
@@ -2125,12 +2217,12 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     if availableOpenInOptions(context: self.context, item: item).count > 1 {
                         preferredAction = .custom(action: ShareControllerAction(title: presentationData.strings.Conversation_FileOpenIn, action: { [weak self] in
                             if let strongSelf = self {
-                                let openInController = OpenInActionSheetController(context: strongSelf.context, forceTheme: forceTheme, item: item, additionalAction: nil, openUrl: { [weak self] url in
+                                let openInController = OpenInOptionsScreen(context: strongSelf.context, forceTheme: forceTheme, item: item, additionalAction: nil, openUrl: { [weak self] url in
                                     if let strongSelf = self {
                                         strongSelf.context.sharedContext.openExternalUrl(context: strongSelf.context, urlContext: .generic, url: url, forceExternal: true, presentationData: presentationData, navigationController: nil, dismissInput: {})
                                     }
                                 })
-                                strongSelf.controllerInteraction?.presentController(openInController, nil)
+                                strongSelf.controllerInteraction?.pushController(openInController)
                             }
                         }))
                     } else {
@@ -2150,7 +2242,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     }
                 }
             }
-            let shareController = self.context.sharedContext.makeShareController(context: self.context, params: ShareControllerParams(subject: subject, preferredAction: preferredAction, forceTheme: forceTheme, dismissed: { [weak self] _ in
+            let shareController = self.context.sharedContext.makeShareScreen(context: self.context, params: ShareControllerParams(subject: subject, preferredAction: preferredAction, forceTheme: forceTheme, dismissed: { [weak self] _ in
                 self?.interacting?(false)
             }, completed: { [weak self] peerIds in
                 if let strongSelf = self {
@@ -2194,7 +2286,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                     })
                 }
             }))
-            self.controllerInteraction?.presentController(shareController, nil)
+            self.context.sharedContext.mainWindow?.present(shareController, on: .root, blockInteraction: true)
         }
     }
     

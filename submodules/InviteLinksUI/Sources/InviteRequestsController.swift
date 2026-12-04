@@ -376,8 +376,14 @@ public func inviteRequestsController(context: AccountContext, updatedPresentatio
         }
     }
     navigateToProfileImpl = { [weak controller] peer in
-        if let navigationController = controller?.navigationController as? NavigationController, let controller = context.sharedContext.makePeerInfoController(context: context, updatedPresentationData: nil, peer: peer._asPeer(), mode: .generic, avatarInitiallyExpanded: peer.largeProfileImage != nil, fromChat: false, requestsContext: nil) {
-            navigationController.pushViewController(controller)
+        if let navigationController = controller?.navigationController as? NavigationController {
+            // Not on the main actor.
+            let avatarInitiallyExpanded = peer.largeProfileImage != nil
+            Task { @MainActor in
+                context.sharedContext.pushPeerInfoController(context: context, peer: peer, avatarInitiallyExpanded: avatarInitiallyExpanded, source: controller, push: { peerController in
+                    navigationController.pushViewController(peerController)
+                })
+            }
         }
     }
     navigateToChatImpl = { [weak controller] peer in
@@ -424,10 +430,10 @@ final class InviteRequestsContextExtractedContentSource: ContextExtractedContent
     }
     
     func takeView() -> ContextControllerTakeViewInfo? {
-        return ContextControllerTakeViewInfo(containingItem: .node(self.sourceNode), contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerTakeViewInfo(containingItem: .node(self.sourceNode), contentAreaInScreenSpace: mainWindowScreenBounds)
     }
     
     func putBack() -> ContextControllerPutBackViewInfo? {
-        return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }

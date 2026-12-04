@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import AsyncDisplayKit
 import Display
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import TelegramPresentationData
@@ -57,7 +56,7 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
     private let iconImageNode: TransformImageNode
     
     private var currentIconImageRepresentation: TelegramMediaImageRepresentation?
-    private var currentMedia: Media?
+    private var currentMedia: EngineRawMedia?
     public var currentPrimaryUrl: String?
     private var currentIsInstantView: Bool?
     
@@ -213,10 +212,10 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
         self.item = item
     }
     
-    override public func layoutForParams(_ params: ListViewItemLayoutParams, item: ListViewItem, previousItem: ListViewItem?, nextItem: ListViewItem?) {
+    override public func layoutForParams(_ params: ListViewItemLayoutParams, item: ListViewItem, neighbors: ListViewItemNeighbors) {
         if let item = item as? ListMessageItem {
             let doLayout = self.asyncLayout()
-            let merged = (top: false, bottom: false, dateAtBottom: item.getDateAtBottom(top: previousItem, bottom: nextItem))
+            let merged = (top: false, bottom: false, dateAtBottom: item.getDateAtBottom(top: neighbors.previous))
             let (layout, apply) = doLayout(item, params, merged.top, merged.bottom, merged.dateAtBottom)
             self.contentSize = layout.contentSize
             self.insets = layout.insets
@@ -414,6 +413,12 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
                         loop: for entity in entities {
                             switch entity.type {
                                 case .Url, .Email:
+                                    // An email address is opened as a web address unless it carries "mailto:":
+                                    // "user@example.com" would open example.com, with "user" as a login.
+                                    var isEmail = false
+                                    if case .Email = entity.type {
+                                        isEmail = true
+                                    }
                                     var range = NSRange(location: entity.range.lowerBound, length: entity.range.upperBound - entity.range.lowerBound)
                                     let nsString = message.text as NSString
                                     if range.location + range.length > nsString.length {
@@ -440,7 +445,7 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
                                         host = urlString
                                     }
                                     if let url = parsedUrl, let host = host {
-                                        primaryUrl = urlString
+                                        primaryUrl = isEmail ? "mailto:" + urlString : urlString
                                         if url.path.hasPrefix("/addstickers/") {
                                             title = NSAttributedString(string: urlString, font: titleFont, textColor: item.presentationData.theme.theme.list.itemPrimaryTextColor)
                                             
@@ -487,7 +492,7 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
                                         if item.presentationData.theme.theme.list.itemAccentColor.isEqual(item.presentationData.theme.theme.list.itemPrimaryTextColor) {
                                             urlAttributedString.addAttribute(NSAttributedString.Key.underlineStyle, value: NSUnderlineStyle.single.rawValue as NSNumber, range: NSMakeRange(0, urlAttributedString.length))
                                         }
-                                        urlAttributedString.addAttribute(NSAttributedString.Key(rawValue: TelegramTextAttributes.URL), value: urlString, range: NSMakeRange(0, urlAttributedString.length))
+                                        urlAttributedString.addAttribute(NSAttributedString.Key(rawValue: TelegramTextAttributes.URL), value: isEmail ? "mailto:" + urlString : urlString, range: NSMakeRange(0, urlAttributedString.length))
                                         linkText = urlAttributedString
 
                                         descriptionText = mutableDescriptionText
@@ -715,6 +720,7 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
                     strongSelf.currentMedia = selectedMedia
                     strongSelf.currentPrimaryUrl = primaryUrl
                     strongSelf.currentIsInstantView = isInstantView
+                    strongSelf.applyListMessageAccessibility(label: listMessageAccessibilityText([title?.string, descriptionText?.string, linkText?.string, authorString]), value: dateText, item: item, contextSourceNode: strongSelf.contextSourceNode, isContextMenuEnabled: strongSelf.containerNode.isGestureEnabled)
                     
                     if let _ = updatedTheme {
                         strongSelf.separatorNode.backgroundColor = item.presentationData.theme.theme.list.itemPlainSeparatorColor
@@ -861,7 +867,7 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
         }
     }
     
-    override public func transitionNode(id: MessageId, media: Media, adjustRect: Bool) -> (ASDisplayNode, CGRect, () -> (UIView?, UIView?))? {
+    override public func transitionNode(id: EngineMessage.Id, media: EngineRawMedia, adjustRect: Bool) -> (ASDisplayNode, CGRect, () -> (UIView?, UIView?))? {
         if let item = self.item, item.message?.id == id, self.iconImageNode.supernode != nil {
             let iconImageNode = self.iconImageNode
             return (self.iconImageNode, self.iconImageNode.bounds, { [weak iconImageNode] in

@@ -90,6 +90,91 @@ public final class ListViewBackingView: UIView {
     override public func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
         return self.target?.accessibilityScroll(direction) ?? false
     }
+
+    // Not an `_ASDisplayView`, so it forwards to ASDK's collector itself: the rows inside the list's bounds, cached for
+    // the run loop turn. An explicitly set array and the `accessibilityUsesViewElements` opt-out keep UIKit's behaviour.
+    override public var accessibilityElements: [Any]? {
+        get {
+            if let elements = super.accessibilityElements {
+                return elements
+            }
+            return ASDisplayNodeCachedAccessibilityElements(self.target).flatMap { listViewAccessibilityReadingOrder($0) }
+        } set(value) {
+            super.accessibilityElements = value
+        }
+    }
+}
+
+/// How much of the next row a VoiceOver-focused row leaves on screen (`listViewAccessibilityFocusScrollPosition`).
+public let listViewAccessibilityFocusPeek: CGFloat = 22.0
+
+/// Where a list scrolls a row VoiceOver has just focused, in list space (y grows with the row index), or nil when it
+/// stays. VoiceOver's swipe only moves to an element that is on screen, and a list is not a scroll view it could scroll
+/// itself, so the row comes into view between `visibleMinY` and `visibleMaxY` (the content area, inside the insets) with
+/// `peekAfter` of the band left for the next row when moving `forward`, `peekBefore` for the previous one otherwise
+/// (zero at the first or last row). A row taller than the band shows its far edge in the direction of travel, or, when
+/// VoiceOver focused an element inside it (`focusedFrame`, in list space; an inline button under a long post), that
+/// element with what follows it in the row or after it, the position still naming the row.
+public func listViewAccessibilityFocusScrollPosition(itemFrame: CGRect, focusedFrame: CGRect? = nil, visibleMinY: CGFloat, visibleMaxY: CGFloat, forward: Bool, peekBefore: CGFloat = listViewAccessibilityFocusPeek, peekAfter: CGFloat = listViewAccessibilityFocusPeek) -> ListViewScrollPosition? {
+    let fits = itemFrame.height <= visibleMaxY - visibleMinY - peekBefore - peekAfter
+    if !fits, let focusedFrame, focusedFrame.height <= visibleMaxY - visibleMinY - 2.0 * listViewAccessibilityFocusPeek {
+        switch listViewAccessibilityFocusScrollPosition(itemFrame: focusedFrame, visibleMinY: visibleMinY, visibleMaxY: visibleMaxY, forward: forward) {
+        case let .top(offset):
+            return .top(offset - (focusedFrame.minY - itemFrame.minY))
+        case let .bottom(offset):
+            return .bottom(offset + (itemFrame.maxY - focusedFrame.maxY))
+        default:
+            return nil
+        }
+    }
+    if fits {
+        let minY = visibleMinY + (forward ? 0.0 : peekBefore)
+        let maxY = visibleMaxY - (forward ? peekAfter : 0.0)
+        if itemFrame.minY < minY {
+            return .top(peekBefore)
+        } else if itemFrame.maxY > maxY {
+            return .bottom(-peekAfter)
+        } else {
+            return nil
+        }
+    } else if forward {
+        return itemFrame.maxY > visibleMaxY - peekAfter ? .bottom(-peekAfter) : nil
+    } else {
+        return itemFrame.minY < visibleMinY + peekBefore ? .top(peekBefore) : nil
+    }
+}
+
+/// ListView's elements in reading order: by origin, top to bottom then leading to trailing, as the collector sorts them,
+/// except that a row reads from its content, below its top inset. A section header is drawn in the top inset of its
+/// first row ("CHATS AND CONTACTS" over the first search result), so by frame the row would be read before its header.
+func listViewAccessibilityReadingOrder(_ elements: [Any]) -> [Any] {
+    if elements.count < 2 {
+        return elements
+    }
+    let keyed: [(origin: CGPoint, index: Int)] = elements.enumerated().map { index, element in
+        var origin: CGPoint
+        if let view = element as? UIView {
+            origin = view.convert(view.bounds, to: nil).origin
+            if let itemNode = view.asyncdisplaykit_node as? ListViewItemNode {
+                origin.y += itemNode.insets.top
+            }
+        } else if let object = element as? NSObject {
+            origin = object.accessibilityFrame.origin
+        } else {
+            origin = CGPoint()
+        }
+        return (origin, index)
+    }
+    let sorted = keyed.sorted { lhs, rhs in
+        if lhs.origin.y != rhs.origin.y {
+            return lhs.origin.y < rhs.origin.y
+        }
+        if lhs.origin.x != rhs.origin.x {
+            return lhs.origin.x < rhs.origin.x
+        }
+        return lhs.index < rhs.index
+    }
+    return sorted.map { elements[$0.index] }
 }
 
 private final class ListViewTimerProxy: NSObject {
@@ -212,6 +297,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     
     public final var rotated = false
     public final var experimentalSnapScrollToItem = false
+    public final var experimentalSnapScrollToPinnedItem = false
     public final var useMainQueueTransactions = false
     
     public final var scrollEnabled: Bool = true {
@@ -294,11 +380,24 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
     }
     public final var verticalScrollIndicatorFollowsOverscroll: Bool = false
+    /// Offsets the vertical scroll indicator from the side edge by the horizontal `scrollIndicatorInsets`
+    /// (which default to the list insets, so a list inset by the safe area keeps its indicator inside it).
+    public final var verticalScrollIndicatorRespectsSideInsets: Bool = false
     
     private var touchesPosition = CGPoint()
     public private(set) var isTracking = false
-    public private(set) var trackingOffset: CGFloat = 0.0
-    public private(set) var beganTrackingAtTopOrigin = false
+    // Per-gesture drag state. Private deliberately: the two halves mean nothing apart, and a consumer
+    // recombining them is a consumer that can get half of it wrong — read
+    // `didInteractivelyDragFromTopOrigin` instead. `trackingOffset` is reset on pan-begin (NOT on
+    // pan-end), so it stays readable by whatever layout pass follows the gesture.
+    private var trackingOffset: CGFloat = 0.0
+    private var beganTrackingAtTopOrigin = false
+    /// True when the current-or-most-recent touch sequence was a real interactive drag — the finger moved
+    /// the content — that began pinned to the content origin (within 10pt). In a rotated chat list that
+    /// origin is the newest-message edge.
+    public var didInteractivelyDragFromTopOrigin: Bool {
+        return !self.trackingOffset.isZero && self.beganTrackingAtTopOrigin
+    }
     public private(set) var isDragging = false
     public private(set) var isDeceleratingAfterTracking = false
     
@@ -374,6 +473,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             self.tapGestureRecognizer?.isEnabled = self.tapped != nil
         }
     }
+    public final var getCustomItemDeleteAnimationDuration: ((ListViewItemNode) -> Double?)?
     
     private let frictionSlider = UISlider()
     private let springSlider = UISlider()
@@ -508,6 +608,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         self.scroller.contentSize = CGSize(width: 0.0, height: infiniteScrollSize * 2.0)
         self.scroller.isHidden = true
         self.scroller.delegate = self.wrappedScrollViewDelegate
+        self.scroller.scrollsToTop = false
         self.view.addSubview(self.scroller)
         self.scroller.panGestureRecognizer.cancelsTouchesInView = true
         self.view.addGestureRecognizer(self.scroller.panGestureRecognizer)
@@ -863,6 +964,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             self.snapToBottomInsetUntilFirstInteraction = false
         }
         self.scrolledToItem = nil
+        self.experimentalSnapScrollToPinnedItem = false
 
         self.scroller.forceDecelerating = false
         self.isDragging = true
@@ -1073,22 +1175,60 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 if remainingFactor.isLessThanOrEqualTo(0.0) {
                     break
                 }
-                
+
                 let itemFactor: CGFloat
                 if CGFloat(1.0).isLessThanOrEqualTo(remainingFactor) {
                     itemFactor = 1.0
                 } else {
                     itemFactor = remainingFactor
                 }
-                
+
                 additionalInverseTopInset += floor(itemNode.apparentBounds.height * itemFactor)
-                
+
                 remainingFactor -= 1.0
             }
         }
         return additionalInverseTopInset
     }
-    
+
+    private func calculatePinToEdgeTopInset() -> CGFloat {
+        var lowestPinnedIndex: Int = Int.max
+        for itemNode in self.itemNodes {
+            guard let index = itemNode.index, index >= 0, index < self.items.count else { continue }
+            if index < lowestPinnedIndex && self.items[index].pinToEdgeWithInset {
+                lowestPinnedIndex = index
+            }
+        }
+        guard lowestPinnedIndex != Int.max else { return 0.0 }
+
+        let visibleArea = self.visibleSize.height - self.insets.top - self.insets.bottom
+
+        var totalAboveAndPinned: CGFloat = 0.0
+        var sawIndexZero = false
+        for itemNode in self.itemNodes {
+            guard let index = itemNode.index else { continue }
+            if index == 0 {
+                sawIndexZero = true
+            }
+            if index < lowestPinnedIndex {
+                totalAboveAndPinned += itemNode.apparentBounds.height
+            } else if index == lowestPinnedIndex {
+                let pinnedHeight = itemNode.apparentBounds.height
+                totalAboveAndPinned += pinnedHeight - self.pinToEdgeBottomExtension(forPinnedHeight: pinnedHeight)
+            }
+        }
+        guard sawIndexZero else { return 0.0 }
+
+        return max(0.0, visibleArea - totalAboveAndPinned)
+    }
+
+    private func pinToEdgeBottomExtension(forPinnedHeight pinnedHeight: CGFloat) -> CGFloat {
+        let visibleArea = self.visibleSize.height - self.insets.top - self.insets.bottom
+        let halfArea = visibleArea * 0.5
+        guard halfArea > 0.0 else { return 0.0 }
+        return max(0.0, pinnedHeight - halfArea)
+    }
+
     private func areAllItemsOnScreen() -> Bool {
         if self.itemNodes.count == 0 {
             return true
@@ -1183,7 +1323,11 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             let additionalInverseTopInset = self.calculateAdditionalTopInverseInset()
             effectiveInsets.top = max(effectiveInsets.top, self.visibleSize.height - additionalInverseTopInset)
         }
-        
+        let pinToEdgeTopInset = self.calculatePinToEdgeTopInset()
+        if pinToEdgeTopInset > 0.0 {
+            effectiveInsets.top = max(effectiveInsets.top, self.insets.top + pinToEdgeTopInset)
+        }
+
         if topItemFound {
             topItemEdge = self.itemNodes[0].apparentFrame.origin.y - self.tempTopInset
         }
@@ -1235,6 +1379,8 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                         transition = .animated(duration: max(updateSizeAndInsets.duration, duration ?? 0.3), curve: .easeInOut)
                     case let .Custom(duration, cp1x, cp1y, cp2x, cp2y):
                         transition = .animated(duration: duration, curve: .custom(cp1x, cp1y, cp2x, cp2y))
+                    case let .CustomSpring(duration, mass, stiffness, damping, initialVelocity):
+                        transition = .animated(duration: duration, curve: .customSpring(mass: mass, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity))
                 }
             }
         } else if let scrollToItem = scrollToItem {
@@ -1250,6 +1396,8 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                         }
                     case let .Custom(duration, cp1x, cp1y, cp2x, cp2y):
                         transition = .animated(duration: duration, curve: .custom(cp1x, cp1y, cp2x, cp2y))
+                    case let .CustomSpring(duration, mass, stiffness, damping, initialVelocity):
+                        transition = .animated(duration: duration, curve: .customSpring(mass: mass, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity))
                 }
             }
         }
@@ -1614,7 +1762,11 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 let additionalInverseTopInset = self.calculateAdditionalTopInverseInset()
                 effectiveInsets.top = max(effectiveInsets.top, self.visibleSize.height - additionalInverseTopInset)
             }
-            
+            let pinToEdgeTopInset = self.calculatePinToEdgeTopInset()
+            if pinToEdgeTopInset > 0.0 {
+                effectiveInsets.top = max(effectiveInsets.top, self.insets.top + pinToEdgeTopInset)
+            }
+
             completeHeight = effectiveInsets.top + effectiveInsets.bottom
             
             if let index = self.itemNodes[self.itemNodes.count - 1].index, index == self.items.count - 1 {
@@ -1713,7 +1865,18 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
     }
     
-    private func nodeForItem(synchronous: Bool, synchronousLoads: Bool, item: ListViewItem, previousNode: QueueLocalObject<ListViewItemNode>?, index: Int, previousItem: ListViewItem?, nextItem: ListViewItem?, params: ListViewItemLayoutParams, updateAnimationIsAnimated: Bool, updateAnimationIsCrossfade: Bool, customAnimationTransition: ControlledTransition?, completion: @escaping (QueueLocalObject<ListViewItemNode>, ListViewItemNodeLayout, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
+    /// The descriptors published by the items adjacent to `index`.
+    ///
+    /// Same index bases as the inline `index == 0 ? nil : self.items[index - 1]` expressions this
+    /// replaces, so the values are identical.
+    func neighbors(at index: Int) -> ListViewItemNeighbors {
+        return ListViewItemNeighbors(
+            previous: index == 0 ? nil : self.items[index - 1].neighborDescriptor,
+            next: index == self.items.count - 1 ? nil : self.items[index + 1].neighborDescriptor
+        )
+    }
+
+    private func nodeForItem(synchronous: Bool, synchronousLoads: Bool, item: ListViewItem, previousNode: QueueLocalObject<ListViewItemNode>?, index: Int, neighbors: ListViewItemNeighbors, params: ListViewItemLayoutParams, updateAnimationIsAnimated: Bool, updateAnimationIsCrossfade: Bool, customAnimationTransition: ControlledTransition?, completion: @escaping (QueueLocalObject<ListViewItemNode>, ListViewItemNodeLayout, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
         if let previousNode = previousNode {
             var controlledTransition: ControlledTransition?
             let updateAnimation: ListViewItemUpdateAnimation
@@ -1752,13 +1915,13 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             }, node: {
                 assert(Queue.mainQueue().isCurrent())
                 return previousNode.syncWith({ $0 })
-            }, params: params, previousItem: previousItem, nextItem: nextItem, animation: updateAnimation, completion: { (layout, apply) in
+            }, params: params, neighbors: neighbors, animation: updateAnimation, completion: { (layout, apply) in
                 if Thread.isMainThread {
                     if synchronous {
                         completion(previousNode, layout, {
                             return (nil, { info in
                                 assert(Queue.mainQueue().isCurrent())
-                                previousNode.with({ $0.index = index })
+                                previousNode.with({ $0.index = index; $0.appliedNeighbors = neighbors })
                                 apply(info)
                             })
                         })
@@ -1767,7 +1930,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                             completion(previousNode, layout, {
                                 return (nil, { info in
                                     assert(Queue.mainQueue().isCurrent())
-                                    previousNode.with({ $0.index = index })
+                                    previousNode.with({ $0.index = index; $0.appliedNeighbors = neighbors })
                                     apply(info)
                                 })
                             })
@@ -1777,7 +1940,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                     completion(previousNode, layout, {
                         return (nil, { info in
                             assert(Queue.mainQueue().isCurrent())
-                            previousNode.with({ $0.index = index })
+                            previousNode.with({ $0.index = index; $0.appliedNeighbors = neighbors })
                             apply(info)
                         })
                     })
@@ -1790,8 +1953,9 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 } else {
                     self.async(f)
                 }
-            }, params: params, synchronousLoads: synchronousLoads, previousItem: previousItem, nextItem: nextItem, completion: { itemNode, apply in
+            }, params: params, synchronousLoads: synchronousLoads, neighbors: neighbors, completion: { itemNode, apply in
                 itemNode.index = index
+                itemNode.appliedNeighbors = neighbors
                 completion(QueueLocalObject(queue: Queue.mainQueue(), generate: { return itemNode }), ListViewItemNodeLayout(contentSize: itemNode.contentSize, insets: itemNode.insets), apply)
             })
         }
@@ -1819,7 +1983,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         })
     }
     
-    public func transaction(deleteIndices: [ListViewDeleteItem], insertIndicesAndItems: [ListViewInsertItem], updateIndicesAndItems: [ListViewUpdateItem], options: ListViewDeleteAndInsertOptions, scrollToItem: ListViewScrollToItem? = nil, additionalScrollDistance: CGFloat = 0.0, updateSizeAndInsets: ListViewUpdateSizeAndInsets? = nil, stationaryItemRange: (Int, Int)? = nil, updateOpaqueState: Any?, completion: @escaping (ListViewDisplayedItemRange) -> Void = { _ in }) {
+    public func transaction(deleteIndices: [ListViewDeleteItem], insertIndicesAndItems: [ListViewInsertItem], updateIndicesAndItems: [ListViewUpdateItem], options: ListViewDeleteAndInsertOptions, scrollToItem: ListViewScrollToItem? = nil, additionalScrollDistance: CGFloat = 0.0, updateSizeAndInsets: ListViewUpdateSizeAndInsets? = nil, stationaryItemRange: (Int, Int)? = nil, customAnimationTransition: ControlledTransition? = nil, updateOpaqueState: Any?, completion: @escaping (ListViewDisplayedItemRange) -> Void = { _ in }) {
         if deleteIndices.isEmpty && insertIndicesAndItems.isEmpty && updateIndicesAndItems.isEmpty && scrollToItem == nil && updateSizeAndInsets == nil && additionalScrollDistance.isZero {
             if let updateOpaqueState = updateOpaqueState {
                 self.opaqueTransactionState = updateOpaqueState
@@ -1831,7 +1995,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         self.transactionQueue.addTransaction({ [weak self] transactionCompletion in
             if let strongSelf = self {
                 strongSelf.transactionOffset = 0.0
-                strongSelf.deleteAndInsertItemsTransaction(deleteIndices: deleteIndices, insertIndicesAndItems: insertIndicesAndItems, updateIndicesAndItems: updateIndicesAndItems, options: options, scrollToItem: scrollToItem, additionalScrollDistance: additionalScrollDistance, updateSizeAndInsets: updateSizeAndInsets, stationaryItemRange: stationaryItemRange, updateOpaqueState: updateOpaqueState, customAnimationTransition: updateSizeAndInsets?.customAnimationTransition, completion: { [weak strongSelf] in
+                strongSelf.deleteAndInsertItemsTransaction(deleteIndices: deleteIndices, insertIndicesAndItems: insertIndicesAndItems, updateIndicesAndItems: updateIndicesAndItems, options: options, scrollToItem: scrollToItem, additionalScrollDistance: additionalScrollDistance, updateSizeAndInsets: updateSizeAndInsets, stationaryItemRange: stationaryItemRange, updateOpaqueState: updateOpaqueState, customAnimationTransition: customAnimationTransition ?? updateSizeAndInsets?.customAnimationTransition, completion: { [weak strongSelf] in
                     completion(strongSelf?.immediateDisplayedItemRange() ?? ListViewDisplayedItemRange(loadedRange: nil, visibleRange: nil))
                     
                     transactionCompletion()
@@ -1962,7 +2126,6 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             let animated = options.contains(.AnimateInsertion)
             
             var remapDeletion: [Int: Int] = [:]
-            var updateAdjacentItemsIndices = Set<Int>()
             
             var i = 0
             while i < state.nodes.count {
@@ -1988,10 +2151,6 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                             previousFrames.removeValue(forKey: index)
                             previousFrames[updatedIndex] = previousFrame
                         }
-                        if deleteIndexSet.contains(index - 1) || deleteIndexSet.contains(index + 1) {
-                            updateAdjacentItemsIndices.insert(updatedIndex)
-                        }
-                        
                         switch state.nodes[i] {
                         case let .Node(_, frame, referenceNode, newNode):
                             state.nodes[i] = .Node(index: updatedIndex, frame: frame, referenceNode: referenceNode, newNode: newNode)
@@ -2047,27 +2206,10 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 }
                 operations.append(.Remap(remapInsertion))
                 
-                var remappedUpdateAdjacentItemsIndices = Set<Int>()
-                for index in updateAdjacentItemsIndices {
-                    if let remappedIndex = remapInsertion[index] {
-                        remappedUpdateAdjacentItemsIndices.insert(remappedIndex)
-                    } else {
-                        remappedUpdateAdjacentItemsIndices.insert(index)
-                    }
-                }
-                updateAdjacentItemsIndices = remappedUpdateAdjacentItemsIndices
             }
             
             if self.debugInfo {
                 //print("state \(state.nodes.map({$0.index ?? -1}))")
-            }
-            
-            for node in state.nodes {
-                if let index = node.index {
-                    if insertedIndexSet.contains(index - 1) || insertedIndexSet.contains(index + 1) {
-                        updateAdjacentItemsIndices.insert(index)
-                    }
-                }
             }
             
             if let (index, boundary) = stationaryItemRange {
@@ -2088,7 +2230,23 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                     print("fillMissingNodes completion \((CACurrentMediaTime() - startTime) * 1000.0) ms")
                 }
                 
-                var updateIndices = updateAdjacentItemsIndices
+                // Relayout a node exactly when the descriptors published by its neighbors
+                // changed. This subsumes the former insert/delete adjacency sweep (an inserted or
+                // deleted item always changes its neighbors' pair, unless the replacement
+                // publishes an equal descriptor, in which case no relayout is needed) and
+                // additionally covers neighbors of *updated* items, which the old policy never
+                // relaid out.
+                //
+                // Runs after index remapping, against final indices, so there is nothing to remap.
+                var updateIndices = Set<Int>()
+                for case let .Node(index, _, referenceNode, _) in updatedState.nodes {
+                    guard let node = referenceNode?.syncWith({ $0 }) else {
+                        continue
+                    }
+                    if node.appliedNeighbors != self.neighbors(at: index) {
+                        updateIndices.insert(index)
+                    }
+                }
                 if widthUpdated {
                     for case let .Node(index, _, _, _) in updatedState.nodes {
                         updateIndices.insert(index)
@@ -2106,7 +2264,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 updateIndices.subtract(explicitelyUpdateIndices)
                 
                 self.updateNodes(synchronous: options.contains(.Synchronous), synchronousLoads: options.contains(.PreferSynchronousResourceLoading), crossfade: options.contains(.AnimateCrossfade), customAnimationTransition: customAnimationTransition, animated: animated, updateIndicesAndItems: updateIndicesAndItems, inputState: updatedState, previousNodes: previousNodes, inputOperations: operations, completion: { updatedState, operations in
-                    self.updateAdjacent(synchronous: options.contains(.Synchronous), animated: animated, customAnimationTransition: customAnimationTransition, state: updatedState, updateAdjacentItemsIndices: updateIndices, operations: operations, completion: { state, operations in
+                    self.updateAdjacent(synchronous: options.contains(.Synchronous), animated: animated, customAnimationTransition: customAnimationTransition, state: updatedState, updateAdjacentItemsIndices: updateIndices, operations: operations, completion: { [self] state, operations in
                         var updatedState = state
                         var updatedOperations = operations
                         updatedState.removeInvisibleNodes(&updatedOperations)
@@ -2227,6 +2385,10 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                             referenceNode.syncWith({ $0 }).addPendingControlledTransition(transition: controlledTransition)
                         }
                         
+                        // Captured once: the completion runs asynchronously, by which time
+                        // self.items may differ from what this layout was computed against.
+                        let appliedNeighbors = self.neighbors(at: index)
+
                         self.items[index].updateNode(async: { f in
                             if synchronous {
                                 f()
@@ -2236,7 +2398,8 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                         }, node: {
                             assert(Queue.mainQueue().isCurrent())
                             return referenceNode.syncWith({ $0 })
-                        }, params: ListViewItemLayoutParams(width: state.visibleSize.width, leftInset: state.insets.left, rightInset: state.insets.right, availableHeight: state.visibleSize.height - state.insets.top - state.insets.bottom), previousItem: index == 0 ? nil : self.items[index - 1], nextItem: index == self.items.count - 1 ? nil : self.items[index + 1], animation: updateAnimation, completion: { layout, apply in
+                        }, params: ListViewItemLayoutParams(width: state.visibleSize.width, leftInset: state.insets.left, rightInset: state.insets.right, availableHeight: state.visibleSize.height - state.insets.top - state.insets.bottom), neighbors: appliedNeighbors, animation: updateAnimation, completion: { layout, apply in
+                            referenceNode.with({ $0.appliedNeighbors = appliedNeighbors })
                             var updatedState = state
                             var updatedOperations = operations
                             
@@ -2310,7 +2473,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                     let index = insertionItemIndexAndDirection.0
                     let threadId = pthread_self()
                     var tailRecurse = false
-                    self.nodeForItem(synchronous: synchronous, synchronousLoads: synchronousLoads, item: self.items[index], previousNode: previousNodes[index], index: index, previousItem: index == 0 ? nil : self.items[index - 1], nextItem: self.items.count == index + 1 ? nil : self.items[index + 1], params: ListViewItemLayoutParams(width: state.visibleSize.width, leftInset: state.insets.left, rightInset: state.insets.right, availableHeight: state.visibleSize.height - state.insets.top - state.insets.bottom), updateAnimationIsAnimated: animated, updateAnimationIsCrossfade: false, customAnimationTransition: customAnimationTransition, completion: { (node, layout, apply) in
+                    self.nodeForItem(synchronous: synchronous, synchronousLoads: synchronousLoads, item: self.items[index], previousNode: previousNodes[index], index: index, neighbors: self.neighbors(at: index), params: ListViewItemLayoutParams(width: state.visibleSize.width, leftInset: state.insets.left, rightInset: state.insets.right, availableHeight: state.visibleSize.height - state.insets.top - state.insets.bottom), updateAnimationIsAnimated: animated, updateAnimationIsCrossfade: false, customAnimationTransition: customAnimationTransition, completion: { (node, layout, apply) in
                         if pthread_equal(pthread_self(), threadId) != 0 && !tailRecurse {
                             tailRecurse = true
                             state.insertNode(index, node: node, layout: layout, apply: apply, offsetDirection: insertionItemIndexAndDirection.1, animated: animated && animatedInsertIndices.contains(index), operations: &operations, itemCount: self.items.count)
@@ -2347,7 +2510,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 if let previousNode = previousNodes[updateItem.index] {
                     let threadId = pthread_self()
                     var tailRecurse = false
-                    self.nodeForItem(synchronous: synchronous, synchronousLoads: synchronousLoads, item: updateItem.item, previousNode: previousNode, index: updateItem.index, previousItem: updateItem.index == 0 ? nil : self.items[updateItem.index - 1], nextItem: updateItem.index == (self.items.count - 1) ? nil : self.items[updateItem.index + 1], params: ListViewItemLayoutParams(width: state.visibleSize.width, leftInset: state.insets.left, rightInset: state.insets.right, availableHeight: state.visibleSize.height - state.insets.top - state.insets.bottom), updateAnimationIsAnimated: animated, updateAnimationIsCrossfade: crossfade, customAnimationTransition: customAnimationTransition, completion: { _, layout, apply in
+                    self.nodeForItem(synchronous: synchronous, synchronousLoads: synchronousLoads, item: updateItem.item, previousNode: previousNode, index: updateItem.index, neighbors: self.neighbors(at: updateItem.index), params: ListViewItemLayoutParams(width: state.visibleSize.width, leftInset: state.insets.left, rightInset: state.insets.right, availableHeight: state.visibleSize.height - state.insets.top - state.insets.bottom), updateAnimationIsAnimated: animated, updateAnimationIsCrossfade: crossfade, customAnimationTransition: customAnimationTransition, completion: { _, layout, apply in
                         state.updateNodeAtItemIndex(updateItem.index, layout: layout, direction: updateItem.directionHint, isAnimated: animated, apply: apply, operations: &operations)
                         
                         updateIndicesAndItems.remove(at: 0)
@@ -2383,7 +2546,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
     }
     
-    private func insertNodeAtIndex(animated: Bool, animateAlpha: Bool, animateFullTransition: Bool, forceAnimateInsertion: Bool, previousFrame: CGRect?, nodeIndex: Int, offsetDirection: ListViewInsertionOffsetDirection, node: ListViewItemNode, layout: ListViewItemNodeLayout, apply: () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void), timestamp: Double, listInsets: UIEdgeInsets, visibleBounds: CGRect, forceInvertOffsetDirection: Bool) {
+    private func insertNodeAtIndex(animated: Bool, animateAlpha: Bool, animateFullTransition: Bool, forceAnimateInsertion: Bool, previousFrame: CGRect?, nodeIndex: Int, offsetDirection: ListViewInsertionOffsetDirection, node: ListViewItemNode, layout: ListViewItemNodeLayout, apply: () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void), timestamp: Double, listInsets: UIEdgeInsets, forceInvertOffsetDirection: Bool) {
         let insertionOrigin = self.referencePointForInsertionAtIndex(nodeIndex)
         
         let nodeOrigin: CGPoint
@@ -2407,7 +2570,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             node.layoutAccessoryItemNode(accessoryItemNode, leftInset: listInsets.left, rightInset: listInsets.right)
         }
         
-        let applyContext = ListViewItemApply(isOnScreen: visibleBounds.intersects(nodeFrame), timestamp: timestamp)
+        let applyContext = ListViewItemApply(timestamp: timestamp)
         apply().1(applyContext)
         let invertOffsetDirection = forceInvertOffsetDirection
         
@@ -2627,6 +2790,34 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
     }
     
+    private var nextAnimationId: Int = 0
+    private func takeNextAnimationId() -> Int {
+        let value = self.nextAnimationId
+        self.nextAnimationId += 1
+        return value
+    }
+    
+    public func isStrictlyScrolledToPinToEdgeItem() -> Bool {
+        guard let targetIndex = self.items.firstIndex(where: { $0.pinToEdgeWithInset }) else {
+            return false
+        }
+        let pinToEdgeTopInset = self.calculatePinToEdgeTopInset()
+        if pinToEdgeTopInset <= 0.0 {
+            return false
+        }
+        for itemNode in self.itemNodes {
+            if itemNode.index == targetIndex {
+                let extensionOffset = self.pinToEdgeBottomExtension(forPinnedHeight: itemNode.apparentBounds.height)
+                guard pinToEdgeTopInset > 0.0 || extensionOffset > 0.0 else {
+                    return false
+                }
+                let expectedMaxY = (self.visibleSize.height - self.insets.bottom + extensionOffset) + itemNode.scrollPositioningInsets.bottom
+                return abs(itemNode.apparentFrame.maxY - expectedMaxY) < 0.5
+            }
+        }
+        return false
+    }
+    
     private func replayOperations(animated: Bool, animateAlpha: Bool, animateCrossfade: Bool, animateFullTransition: Bool, customAnimationTransition: ControlledTransition?, synchronous: Bool, synchronousLoads: Bool, animateTopItemVerticalOrigin: Bool, operations: [ListViewStateOperation], requestItemInsertionAnimationsIndices: Set<Int>, scrollToItem originalScrollToItem: ListViewScrollToItem?, additionalScrollDistance: CGFloat, updateSizeAndInsets: ListViewUpdateSizeAndInsets?, stationaryItemIndex: Int?, updateOpaqueState: Any?, forceInvertOffsetDirection: Bool = false, completion: () -> Void) {
         var scrollToItem: ListViewScrollToItem?
         var isExperimentalSnapToScrollToItem = false
@@ -2634,6 +2825,9 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             scrollToItem = originalScrollToItem
             if self.experimentalSnapScrollToItem {
                 self.scrolledToItem = (originalScrollToItem.index, originalScrollToItem.position)
+            }
+            if originalScrollToItem.index < self.items.count && self.items[originalScrollToItem.index].pinToEdgeWithInset {
+                self.experimentalSnapScrollToPinnedItem = true
             }
         } else if let scrolledToItem = self.scrolledToItem, self.experimentalSnapScrollToItem {
             var curve: ListViewAnimationCurve = .Default(duration: nil)
@@ -2644,6 +2838,23 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             }
             scrollToItem = ListViewScrollToItem(index: scrolledToItem.0, position: scrolledToItem.1, animated: animated, curve: curve, directionHint: .Down)
             isExperimentalSnapToScrollToItem = true
+        } else if self.experimentalSnapScrollToPinnedItem {
+            if let index = self.items.firstIndex(where: { $0.pinToEdgeWithInset }) {
+                isExperimentalSnapToScrollToItem = true
+                var curve: ListViewAnimationCurve = .Default(duration: nil)
+                var animated = false
+                if let updateSizeAndInsets = updateSizeAndInsets {
+                    curve = updateSizeAndInsets.curve
+                    animated = !updateSizeAndInsets.duration.isZero
+                }
+                scrollToItem = ListViewScrollToItem(index: index, position: self.rotated ? .bottom(0.0) : .top(0.0), animated: animated, curve: curve, directionHint: .Down)
+            }
+        }
+        
+        if scrollToItem == nil {
+            if self.itemNodes.isEmpty, self.items.contains(where: { $0.pinToEdgeWithInset }) {
+                scrollToItem = ListViewScrollToItem(index: 0, position: self.rotated ? .bottom(0.0) : .top(0.0), animated: false, curve: .Default(duration: 0.0), directionHint: .Down)
+            }
         }
         
         weak var highlightedItemNode: ListViewItemNode?
@@ -2733,7 +2944,6 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         var hadInserts = false
         var hadChangesToItemNodes = false
         
-        let visibleBounds = CGRect(origin: CGPoint(), size: self.visibleSize)
         
         for operation in operations {
             switch operation {
@@ -2755,7 +2965,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                         updatedPreviousFrame = nil
                     }
                     
-                    self.insertNodeAtIndex(animated: nodeAnimated, animateAlpha: animateAlpha, animateFullTransition: animateFullTransition, forceAnimateInsertion: forceAnimateInsertion, previousFrame: updatedPreviousFrame, nodeIndex: index, offsetDirection: offsetDirection, node: node, layout: layout, apply: apply, timestamp: timestamp, listInsets: listInsets, visibleBounds: visibleBounds, forceInvertOffsetDirection: forceInvertOffsetDirection)
+                    self.insertNodeAtIndex(animated: nodeAnimated, animateAlpha: animateAlpha, animateFullTransition: animateFullTransition, forceAnimateInsertion: forceAnimateInsertion, previousFrame: updatedPreviousFrame, nodeIndex: index, offsetDirection: offsetDirection, node: node, layout: layout, apply: apply, timestamp: timestamp, listInsets: listInsets, forceInvertOffsetDirection: forceInvertOffsetDirection)
                     hadInserts = true
                     hadChangesToItemNodes = true
                     if let _ = updatedPreviousFrame {
@@ -2816,10 +3026,10 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                     if let height = height, let previousLayout = previousLayout {
                         if takenPreviousNodes.contains(referenceNode) {
                             let tempNode = ListViewTempItemNode(layerBacked: true)
-                            self.insertNodeAtIndex(animated: false, animateAlpha: false, animateFullTransition: false, forceAnimateInsertion: false, previousFrame: nil, nodeIndex: index, offsetDirection: offsetDirection, node: tempNode, layout: ListViewItemNodeLayout(contentSize: CGSize(width: self.visibleSize.width, height: height), insets: UIEdgeInsets()), apply: { return (nil, { _ in }) }, timestamp: timestamp, listInsets: listInsets, visibleBounds: visibleBounds, forceInvertOffsetDirection: forceInvertOffsetDirection)
+                            self.insertNodeAtIndex(animated: false, animateAlpha: false, animateFullTransition: false, forceAnimateInsertion: false, previousFrame: nil, nodeIndex: index, offsetDirection: offsetDirection, node: tempNode, layout: ListViewItemNodeLayout(contentSize: CGSize(width: self.visibleSize.width, height: height), insets: UIEdgeInsets()), apply: { return (nil, { _ in }) }, timestamp: timestamp, listInsets: listInsets, forceInvertOffsetDirection: forceInvertOffsetDirection)
                         } else {
                             referenceNode.index = nil
-                            self.insertNodeAtIndex(animated: false, animateAlpha: false, animateFullTransition: false, forceAnimateInsertion: false, previousFrame: nil, nodeIndex: index, offsetDirection: offsetDirection, node: referenceNode, layout: previousLayout, apply: { return (nil, { _ in }) }, timestamp: timestamp, listInsets: listInsets, visibleBounds: visibleBounds, forceInvertOffsetDirection: forceInvertOffsetDirection)
+                            self.insertNodeAtIndex(animated: false, animateAlpha: false, animateFullTransition: false, forceAnimateInsertion: false, previousFrame: nil, nodeIndex: index, offsetDirection: offsetDirection, node: referenceNode, layout: previousLayout, apply: { return (nil, { _ in }) }, timestamp: timestamp, listInsets: listInsets, forceInvertOffsetDirection: forceInvertOffsetDirection)
                             if let verticalScrollIndicator = self.verticalScrollIndicator {
                                 self.insertSubnode(referenceNode, belowSubnode: verticalScrollIndicator)
                             } else {
@@ -2893,10 +3103,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                     let updatedApparentHeight = node.bounds.size.height
                     let updatedInsets = node.insets
                     
-                    var apparentFrame = node.apparentFrame
-                    apparentFrame.size.height = updatedApparentHeight
-                    
-                    let applyContext = ListViewItemApply(isOnScreen: visibleBounds.intersects(apparentFrame), timestamp: timestamp)
+                    let applyContext = ListViewItemApply(timestamp: timestamp)
                     apply().1(applyContext)
                     let invertOffsetDirection = applyContext.invertOffsetDirection || forceInvertOffsetDirection
                     
@@ -3022,13 +3229,33 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         
         if let scrollToItem = scrollToItem, !self.areAllItemsOnScreen() || !sizeOrInsetsUpdated {
             self.stopScrolling()
-            
+
             for itemNode in self.itemNodes {
                 if let index = itemNode.index, index == scrollToItem.index {
                     let insets = self.insets// updateSizeAndInsets?.insets ?? self.insets
-                    
+
+                    var isPinToEdgeTarget = false
+                    if index >= 0, index < self.items.count, self.items[index].pinToEdgeWithInset {
+                        let pinExtension = self.pinToEdgeBottomExtension(forPinnedHeight: itemNode.apparentBounds.height)
+                        if self.calculatePinToEdgeTopInset() > 0.0 || pinExtension > 0.0 {
+                            isPinToEdgeTarget = true
+                            for otherNode in self.itemNodes {
+                                guard let otherIndex = otherNode.index else { continue }
+                                guard otherIndex >= 0, otherIndex < self.items.count else { continue }
+                                if otherIndex < index, self.items[otherIndex].pinToEdgeWithInset {
+                                    isPinToEdgeTarget = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+
                     var offset: CGFloat
-                    switch scrollToItem.position {
+                    if isPinToEdgeTarget {
+                        let extensionOffset = self.pinToEdgeBottomExtension(forPinnedHeight: itemNode.apparentBounds.height)
+                        offset = (self.visibleSize.height - insets.bottom + extensionOffset) - itemNode.apparentFrame.maxY + itemNode.scrollPositioningInsets.bottom
+                    } else {
+                        switch scrollToItem.position {
                         case let .bottom(additionalOffset):
                             offset = (self.visibleSize.height - insets.bottom) - itemNode.apparentFrame.maxY + itemNode.scrollPositioningInsets.bottom + additionalOffset
                         case let .top(additionalOffset):
@@ -3066,8 +3293,9 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                                     offset = 0.0
                                 }
                             }
+                        }
                     }
-                    
+
                     for itemNode in self.itemNodes {
                         var frame = itemNode.frame
                         frame.origin.y += offset
@@ -3126,37 +3354,36 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         
         if let updateSizeAndInsets = updateSizeAndInsets {
             if self.insets != updateSizeAndInsets.insets || self.headerInsets != updateSizeAndInsets.headerInsets || !self.visibleSize.height.isEqual(to: updateSizeAndInsets.size.height) {
+                let previousPinToEdgeTopInset = self.calculatePinToEdgeTopInset()
                 let previousVisibleSize = self.visibleSize
                 self.visibleSize = updateSizeAndInsets.size
-                
+
                 var offsetFix: CGFloat
+                var offsetFixUsesEffectiveTopInset = false
                 let insetDeltaOffsetFix: CGFloat = 0.0
                 if (self.isTracking && !self.allowInsetFixWhileTracking) || isExperimentalSnapToScrollToItem {
                     offsetFix = 0.0
                 } else if self.snapToBottomInsetUntilFirstInteraction {
                     offsetFix = -updateSizeAndInsets.insets.bottom + self.insets.bottom
                 } else {
-                    /*if let visualInsets = self.visualInsets, animated, (visualInsets.top == updateSizeAndInsets.insets.top || visualInsets.top == self.insets.top) {
-                        offsetFix = 0.0
-                    } else {*/
-                        offsetFix = updateSizeAndInsets.insets.top - self.insets.top
-                    //}
+                    offsetFix = updateSizeAndInsets.insets.top - self.insets.top
+                    offsetFixUsesEffectiveTopInset = true
                 }
-                
+
                 offsetFix += additionalScrollDistance
-                
-                /*if let topItemNode = self.itemNodes.first(where: { $0.index == 0 }) {
-                    let topEdge = self.scroller.contentOffset.y + updateSizeAndInsets.insets.top
-                    offsetFix = -(topEdge - topItemNode.apparentFrame.minY)
-                }*/
-                
+
                 self.insets = updateSizeAndInsets.insets
                 self.headerInsets = updateSizeAndInsets.headerInsets ?? self.insets
                 self.scrollIndicatorInsets = updateSizeAndInsets.scrollIndicatorInsets ?? self.insets
                 self.itemOffsetInsets = updateSizeAndInsets.itemOffsetInsets
                 self.ensureTopInsetForOverlayHighlightedItems = updateSizeAndInsets.ensureTopInsetForOverlayHighlightedItems
                 self.visibleSize = updateSizeAndInsets.size
-                
+
+                if offsetFixUsesEffectiveTopInset {
+                    let updatedPinToEdgeTopInset = self.calculatePinToEdgeTopInset()
+                    offsetFix += updatedPinToEdgeTopInset - previousPinToEdgeTopInset
+                }
+
                 for itemNode in self.itemNodes {
                     itemNode.updateFrame(itemNode.frame.offsetBy(dx: 0.0, dy: offsetFix), within: self.visibleSize, transition: customAnimationTransition)
                 }
@@ -3211,6 +3438,12 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                             
                             springAnimation.isAdditive = true
                             animation = springAnimation
+                        case let .CustomSpring(duration, mass, stiffness, damping, initialVelocity):
+                            let curve: ContainedViewLayoutTransitionCurve = .customSpring(mass: mass, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity)
+                            headerNodesTransition = (.animated(duration: duration, curve: curve), false, -completeOffset)
+                            animationCurve = curve
+                            animationDuration = duration
+                            animation = makeCustomSpringSublayerTransformAnimation(layer: self.layer, curve: curve, duration: duration, offset: -completeOffset)
                         case let .Custom(duration, cp1x, cp1y, cp2x, cp2y):
                             headerNodesTransition = (.animated(duration: duration, curve: .custom(cp1x, cp1y, cp2x, cp2y)), false, -completeOffset)
                             animationCurve = .custom(cp1x, cp1y, cp2x, cp2y)
@@ -3239,16 +3472,15 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                             animation = basicAnimation
                     }
                     
-                    deferredUpdateVisible = true
-                    animation.completion = { [weak self] _ in
-                        self?.updateItemNodesVisibilities(onlyPositive: false)
-                    }
-                    self.layer.add(animation, forKey: nil)
-                    if !completeOffset.isZero {
-                        for itemNode in self.itemNodes {
-                            itemNode.applyAbsoluteOffset(value: CGPoint(x: 0.0, y: -completeOffset), animationCurve: animationCurve, duration: animationDuration)
+                    if customAnimationTransition == nil {
+                        deferredUpdateVisible = true
+                        animation.completion = { [weak self] _ in
+                            self?.updateItemNodesVisibilities(onlyPositive: false)
                         }
-                        self.didScrollWithOffset?(-completeOffset, ContainedViewLayoutTransition.animated(duration: animationDuration, curve: animationCurve), nil, self.isTrackingOrDecelerating)
+                        self.layer.add(animation, forKey: "animation-\(self.takeNextAnimationId())")
+                        if !completeOffset.isZero {
+                            self.didScrollWithOffset?(-completeOffset, ContainedViewLayoutTransition.animated(duration: animationDuration, curve: animationCurve), nil, self.isTrackingOrDecelerating)
+                        }
                     }
                 } else {
                     self.didScrollWithOffset?(-completeOffset, .immediate, nil, self.isTrackingOrDecelerating)
@@ -3291,9 +3523,6 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 self.layer.add(springAnimation, forKey: nil)
 
                 if !completeOffset.isZero {
-                    for itemNode in self.itemNodes {
-                        itemNode.applyAbsoluteOffset(value: CGPoint(x: 0.0, y: -completeOffset), animationCurve: .spring, duration: duration)
-                    }
                     self.didScrollWithOffset?(-completeOffset, .animated(duration: duration, curve: .spring), nil, self.isTrackingOrDecelerating)
                 }
             } else {
@@ -3478,6 +3707,8 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                         headerNodesTransition = (.animated(duration: duration ?? 0.3, curve: .easeInOut), true, headerNodesTransition.2 - offsetOrZero)
                     case let .Custom(duration, cp1x, cp1y, cp2x, cp2y):
                         headerNodesTransition = (.animated(duration: duration, curve: .custom(cp1x, cp1y, cp2x, cp2y)), headerNodesTransition.1, headerNodesTransition.2 - offsetOrZero)
+                    case let .CustomSpring(duration, mass, stiffness, damping, initialVelocity):
+                        headerNodesTransition = (.animated(duration: duration, curve: .customSpring(mass: mass, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity)), headerNodesTransition.1, headerNodesTransition.2 - offsetOrZero)
                 }
                 for (_, headerNode) in self.itemHeaderNodes {
                     previousItemHeaderNodes.append(headerNode)
@@ -3554,6 +3785,12 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                             
                             animation = springAnimation
                             reverseAnimation = reverseSpringAnimation
+                        case let .CustomSpring(duration, mass, stiffness, damping, initialVelocity):
+                            let curve: ContainedViewLayoutTransitionCurve = .customSpring(mass: mass, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity)
+                            animationCurve = curve
+                            animationDuration = duration
+                            animation = makeCustomSpringSublayerTransformAnimation(layer: self.layer, curve: curve, duration: duration, offset: -offset)
+                            reverseAnimation = makeCustomSpringSublayerTransformAnimation(layer: self.layer, curve: curve, duration: duration, offset: offset)
                         case let .Custom(duration, cp1x, cp1y, cp2x, cp2y):
                             animationCurve = .custom(cp1x, cp1y, cp2x, cp2y)
                             animationDuration = duration
@@ -3670,15 +3907,9 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                                 headerNode.removeFromSupernode()
                             }
                         }
-                        self.layer.add(animation, forKey: nil)
+                        self.layer.add(animation, forKey: "animation-\(self.takeNextAnimationId()))")
                     }
 
-                    for itemNode in self.itemNodes {
-                        itemNode.applyAbsoluteOffset(value: CGPoint(x: 0.0, y: -offset), animationCurve: animationCurve, duration: animationDuration)
-                    }
-                    for itemNode in temporaryPreviousNodes {
-                        itemNode.applyAbsoluteOffset(value: CGPoint(x: 0.0, y: -offset), animationCurve: animationCurve, duration: animationDuration)
-                    }
                     self.didScrollWithOffset?(-offset, .animated(duration: animationDuration, curve: animationCurve), nil, self.isTrackingOrDecelerating)
                     if let verticalScrollIndicator = self.verticalScrollIndicator {
                         verticalScrollIndicator.layer.add(reverseAnimation, forKey: nil)
@@ -3988,6 +4219,12 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                                 } else {
                                     headerNode.layer.animateBoundsOriginAdditive(from: offset, to: CGPoint(), duration: duration, mediaTimingFunction: CAMediaTimingFunction(name: CAMediaTimingFunctionName.easeInEaseOut))
                                 }
+                            case .easeIn:
+                                if transition.1 {
+                                    headerNode.layer.animateBoundsOriginAdditive(from: offset, to: CGPoint(), duration: duration, mediaTimingFunction: ContainedViewLayoutTransitionCurve.slide.mediaTimingFunction)
+                                } else {
+                                    headerNode.layer.animateBoundsOriginAdditive(from: offset, to: CGPoint(), duration: duration, mediaTimingFunction: CAMediaTimingFunction(name: CAMediaTimingFunctionName.easeIn))
+                                }
                         }
                 }
                 
@@ -4132,7 +4369,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                         if itemHeader.stickOverInsets {
                             itemMaxY = itemFrame.maxY
                         } else {
-                            itemMaxY = itemFrame.maxY - (self.rotated ? itemNode.insets.top : itemNode.insets.bottom)
+                            itemMaxY = itemFrame.maxY - (self.rotated ? (itemNode.insets.top + itemNode.stickyHeaderBandTrim) : itemNode.insets.bottom)
                         }
                         
                         if let (previousHeaderId, previousUpperBound, previousUpperIndex, previousUpperBoundEdge, previousLowerBound, previousLowerIndex, previousHeaderItem, hasValidNodes) = previousHeaderBySpace[itemHeader.id.space] {
@@ -4419,7 +4656,10 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 
                 let approximateScrollingProgress = approximateOffset / (approximateContentHeight - approximateVisibleHeight)
                 
-                let indicatorSideInset: CGFloat = 3.0
+                var indicatorSideInset: CGFloat = 3.0
+                if self.verticalScrollIndicatorRespectsSideInsets {
+                    indicatorSideInset += self.rotated ? self.scrollIndicatorInsets.left : self.scrollIndicatorInsets.right
+                }
                 var indicatorTopInset: CGFloat = 3.0
                 if self.verticalScrollIndicatorFollowsOverscroll {
                     if scrollingIndicatorState.topItem.index == 0 {
@@ -4790,7 +5030,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
         
         if requestUpdateVisibleItems {
-            self.enqueueUpdateVisibleItems(synchronous: false)
+            self.enqueueUpdateVisibleItems(synchronous: self.experimentalSnapScrollToPinnedItem)
         }
         
         if scrollingForReorder {
@@ -5059,6 +5299,32 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
     }
     
+    private var lastAccessibilityFocusedIndex: Int?
+
+    /// VoiceOver focused `node` (`ListViewItemNode.accessibilityElementDidBecomeFocused`), or `focusedFrame` (window
+    /// coordinates) inside it: scrolls it into view with the row after it, in the direction VoiceOver is moving, showing at
+    /// the edge, so the next swipe has an element on screen to move to. The direction is guessed from the previously
+    /// focused row.
+    public func ensureItemNodeVisibleForAccessibilityFocus(_ node: ListViewItemNode, focusedFrame: CGRect?) {
+        guard let index = node.index else {
+            return
+        }
+        let forward = self.lastAccessibilityFocusedIndex.flatMap({ index >= $0 }) ?? true
+        self.lastAccessibilityFocusedIndex = index
+        guard let position = listViewAccessibilityFocusScrollPosition(
+            itemFrame: node.apparentFrame,
+            focusedFrame: focusedFrame.flatMap { self.view.convert($0, from: nil) },
+            visibleMinY: self.insets.top,
+            visibleMaxY: self.visibleSize.height - self.insets.bottom,
+            forward: forward,
+            peekBefore: index > 0 ? listViewAccessibilityFocusPeek : 0.0,
+            peekAfter: index < self.items.count - 1 ? listViewAccessibilityFocusPeek : 0.0
+        ) else {
+            return
+        }
+        self.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: ListViewDeleteAndInsertOptions(), scrollToItem: ListViewScrollToItem(index: index, position: position, animated: false, curve: .Default(duration: nil), directionHint: forward ? .Down : .Up), updateSizeAndInsets: nil, stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
+    }
+
     public func ensureItemNodeVisibleAtTopInset(_ node: ListViewItemNode) {
         if let index = node.index {
             if node.frame.minY != self.insets.top {
@@ -5346,7 +5612,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     }
     
     open func customItemDeleteAnimationDuration(itemNode: ListViewItemNode) -> Double? {
-        return nil
+        return self.getCustomItemDeleteAnimationDuration?(itemNode)
     }
 }
 
@@ -5355,4 +5621,23 @@ private func findAccessibilityFocus(_ node: ASDisplayNode) -> Bool {
         return true
     }
     return false
+}
+
+/// Builds the additive `sublayerTransform` translation that scrolls the list with a `.customSpring` curve.
+/// Goes through `CALayer.makeAnimation` so the spring is configured (settling duration, speed scaling,
+/// duration factor, frame rate) exactly like every `ContainedViewLayoutTransition` spring, which keeps the
+/// list scroll in lockstep with content animated by the same curve.
+private func makeCustomSpringSublayerTransformAnimation(layer: CALayer, curve: ContainedViewLayoutTransitionCurve, duration: Double, offset: CGFloat) -> CABasicAnimation {
+    let fromValue = NSValue(caTransform3D: CATransform3DMakeTranslation(0.0, offset, 0.0))
+    let toValue = NSValue(caTransform3D: CATransform3DIdentity)
+    if let animation = layer.makeAnimation(from: fromValue, to: toValue, keyPath: "sublayerTransform", timingFunction: curve.timingFunction, duration: duration, additive: true) as? CABasicAnimation {
+        return animation
+    }
+    let animation = CABasicAnimation(keyPath: "sublayerTransform")
+    animation.fromValue = fromValue
+    animation.toValue = toValue
+    animation.duration = duration * UIView.animationDurationFactor()
+    animation.isRemovedOnCompletion = true
+    animation.isAdditive = true
+    return animation
 }

@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import Display
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import TelegramPresentationData
 import TelegramUIPreferences
@@ -16,6 +15,7 @@ import Geocoding
 import WallpaperResources
 import Sunrise
 import ThemeSettingsThemeItem
+import ChatTimerScreen
 
 private enum TriggerMode {
     case system
@@ -239,9 +239,9 @@ private enum ThemeAutoNightSettingsControllerEntry: ItemListNodeEntry {
                     arguments.openTimeBasedManual(.to)
                 })
             case let .brightnessValue(theme, value):
-                return ThemeSettingsBrightnessItem(theme: theme, value: Int32(value * 100.0), sectionId: self.section, updated: { value in
+                return ThemeSettingsBrightnessItem(systemStyle: .glass, theme: theme, value: Int32(value * 100.0), sectionId: self.section, updated: { value in
                     arguments.updateAutomaticBrightness(Double(value) / 100.0)
-                })
+                }, accessibilityLabel: presentationData.strings.PhotoEditor_ExposureTool)
             case let .settingInfo(_, text):
                 return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
             case let .themeHeader(_, title):
@@ -372,12 +372,12 @@ public func themeAutoNightSettingsController(context: AccountContext) -> ViewCon
         |> take(1)
         |> deliverOnMainQueue).start(next: { stagingSettings, sharedData in
             let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.presentationThemeSettings]?.get(PresentationThemeSettings.self) ?? PresentationThemeSettings.defaultSettings
-            let updated = f(stagingSettings ?? settings.automaticThemeSwitchSetting)
+            let updated = f(stagingSettings ?? settings.currentModeAutomaticThemeSwitchSetting)
             stagingSettingsPromise.set(updated)
             if areSettingsValid(updated) {
                 let _ = updatePresentationThemeSettingsInteractively(accountManager: context.sharedContext.accountManager, { current in
                     var current = current
-                    current.automaticThemeSwitchSetting = updated
+                    current.currentModeAutomaticThemeSwitchSetting = updated
                     return current
                 }).start()
             }
@@ -488,32 +488,44 @@ public func themeAutoNightSettingsController(context: AccountContext) -> ViewCon
                     break
             }
             
-            presentControllerImpl?(ThemeAutoNightTimeSelectionActionSheet(context: context, currentValue: currentValue, applyValue: { value in
-                guard let value = value else {
-                    return
-                }
-                updateSettings { settings in
-                    var settings = settings
-                    switch settings.trigger {
-                        case let .timeBased(setting):
-                            switch setting {
-                            case var .manual(fromSeconds, toSeconds):
-                                switch field {
-                                case .from:
-                                    fromSeconds = value
-                                case .to:
-                                    toSeconds = value
+            let controller = ChatTimerScreen(
+                context: context,
+                configuration: ChatTimerScreen.Configuration(
+                    style: .default,
+                    picker: .timeOfDay,
+                    currentValue: currentValue,
+                    pickerValueMapping: .secondsFromMidnightGMT,
+                    primaryActionTitle: { strings, _, _ in
+                        strings.Wallpaper_Set
+                    }
+                ),
+                completion: { value in
+                    guard let value = value else {
+                        return
+                    }
+                    updateSettings { settings in
+                        var settings = settings
+                        switch settings.trigger {
+                            case let .timeBased(setting):
+                                switch setting {
+                                case var .manual(fromSeconds, toSeconds):
+                                    switch field {
+                                    case .from:
+                                        fromSeconds = value
+                                    case .to:
+                                        toSeconds = value
+                                    }
+                                    settings.trigger = .timeBased(setting: .manual(fromSeconds: fromSeconds, toSeconds: toSeconds))
+                                default:
+                                    break
                                 }
-                                settings.trigger = .timeBased(setting: .manual(fromSeconds: fromSeconds, toSeconds: toSeconds))
                             default:
                                 break
-                            }
-                        default:
-                            break
+                        }
+                        return settings
                     }
-                    return settings
-                }
-            }))
+                })
+            presentControllerImpl?(controller)
             
             return settings
         }
@@ -540,7 +552,7 @@ public func themeAutoNightSettingsController(context: AccountContext) -> ViewCon
         
         let resolvedWallpaper: Signal<TelegramWallpaper?, NoError>
         if case let .file(file) = presentationTheme.chat.defaultWallpaper, file.id == 0 {
-            resolvedWallpaper = cachedWallpaper(account: context.account, slug: file.slug, settings: file.settings)
+            resolvedWallpaper = cachedWallpaper(engine: context.engine, network: context.account.network, slug: file.slug, settings: file.settings)
             |> map { wallpaper -> TelegramWallpaper? in
                 return wallpaper?.wallpaper
             }
@@ -566,21 +578,22 @@ public func themeAutoNightSettingsController(context: AccountContext) -> ViewCon
     })
     
     let cloudThemes = Promise<[TelegramTheme]>()
-    let updatedCloudThemes = telegramThemes(postbox: context.account.postbox, network: context.account.network, accountManager: context.sharedContext.accountManager)
+    let updatedCloudThemes = context.engine.themes.themes(accountManager: context.sharedContext.accountManager)
     cloudThemes.set(updatedCloudThemes)
     
     let signal = combineLatest(context.sharedContext.presentationData |> deliverOnMainQueue, sharedData |> deliverOnMainQueue, cloudThemes.get() |> deliverOnMainQueue, stagingSettingsPromise.get() |> deliverOnMainQueue)
     |> map { presentationData, sharedData, cloudThemes, stagingSettings -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.presentationThemeSettings]?.get(PresentationThemeSettings.self) ?? PresentationThemeSettings.defaultSettings
         
-        let defaultThemes: [PresentationThemeReference] = [.builtin(.night), .builtin(.nightAccent)]
+        // Without bubbles Neutral Night leads, as Neutral leads Appearance.
+        let defaultThemes: [PresentationThemeReference] = settings.chatBubbleSettings.bubbleMode ? [.builtin(.night), .builtin(.nightAccent)] : [.builtin(.neutralNight), .builtin(.night), .builtin(.nightAccent)]
         let cloudThemes: [PresentationThemeReference] = cloudThemes.map { .cloud(PresentationCloudTheme(theme: $0, resolvedWallpaper: nil, creatorAccountId: $0.isCreator ? context.account.id : nil)) }
         
         var availableThemes = defaultThemes
         availableThemes.append(contentsOf: cloudThemes)
         
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.AutoNightTheme_Title), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
-        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: themeAutoNightSettingsControllerEntries(theme: presentationData.theme, strings: presentationData.strings, settings: settings, switchSetting: stagingSettings ?? settings.automaticThemeSwitchSetting, availableThemes: availableThemes, dateTimeFormat: presentationData.dateTimeFormat), style: .blocks, animateChanges: false)
+        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: themeAutoNightSettingsControllerEntries(theme: presentationData.theme, strings: presentationData.strings, settings: settings, switchSetting: stagingSettings ?? settings.currentModeAutomaticThemeSwitchSetting, availableThemes: availableThemes, dateTimeFormat: presentationData.dateTimeFormat), style: .blocks, animateChanges: false)
         
         return (controllerState, (listState, arguments))
     }

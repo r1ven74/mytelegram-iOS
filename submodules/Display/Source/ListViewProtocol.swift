@@ -32,8 +32,6 @@ public protocol ListView: ASDisplayNode {
     var insets: UIEdgeInsets { get }
     var visibleSize: CGSize { get }
     var isTracking: Bool { get }
-    var trackingOffset: CGFloat { get }
-    var beganTrackingAtTopOrigin: Bool { get }
     var isDragging: Bool { get }
     var edgeEffectExtension: CGFloat { get }
     var displayedItemRange: ListViewDisplayedItemRange { get }
@@ -67,6 +65,7 @@ public protocol ListView: ASDisplayNode {
         additionalScrollDistance: CGFloat,
         updateSizeAndInsets: ListViewUpdateSizeAndInsets?,
         stationaryItemRange: (Int, Int)?,
+        customAnimationTransition: ControlledTransition?,
         updateOpaqueState: Any?,
         completion: @escaping (ListViewDisplayedItemRange) -> Void
     )
@@ -86,6 +85,7 @@ public protocol ListView: ASDisplayNode {
     func forEachAccessoryItemNode(_ f: (ListViewAccessoryItemNode) -> Void)
 
     func ensureItemNodeVisible(_ node: ListViewItemNode, animated: Bool, overflow: CGFloat, allowIntersection: Bool, atTop: Bool, curve: ListViewAnimationCurve)
+    func ensureItemNodeVisibleForAccessibilityFocus(_ node: ListViewItemNode, focusedFrame: CGRect?)
 
     func clearHighlightAnimated(_ animated: Bool)
 }
@@ -102,6 +102,7 @@ public extension ListView {
         additionalScrollDistance: CGFloat = 0.0,
         updateSizeAndInsets: ListViewUpdateSizeAndInsets? = nil,
         stationaryItemRange: (Int, Int)? = nil,
+        customAnimationTransition: ControlledTransition? = nil,
         updateOpaqueState: Any?,
         completion: @escaping (ListViewDisplayedItemRange) -> Void = { _ in }
     ) {
@@ -114,6 +115,7 @@ public extension ListView {
             additionalScrollDistance: additionalScrollDistance,
             updateSizeAndInsets: updateSizeAndInsets,
             stationaryItemRange: stationaryItemRange,
+            customAnimationTransition: customAnimationTransition,
             updateOpaqueState: updateOpaqueState,
             completion: completion
         )

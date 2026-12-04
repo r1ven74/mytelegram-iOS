@@ -281,6 +281,15 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
         
         self.addSubnode(self.rateButton)
         self.addSubnode(self.accessibilityAreaNode)
+        // The title opens the player, as the panel's tap does.
+        self.accessibilityAreaNode.accessibilityTraits = [.button]
+        self.accessibilityAreaNode.activate = { [weak self] in
+            guard let self, let tapAction = self.tapAction else {
+                return false
+            }
+            tapAction()
+            return true
+        }
         
         self.actionButton.addSubnode(self.playPauseIconNode)
         
@@ -352,6 +361,7 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
         self.scrollNode.view.isPagingEnabled = true
         self.scrollNode.view.showsHorizontalScrollIndicator = false
         self.scrollNode.view.showsVerticalScrollIndicator = false
+        self.scrollNode.view.scrollsToTop = false
         
         let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.tapGesture(_:)))
         self.tapRecognizer = tapRecognizer
@@ -826,6 +836,6 @@ private final class HeaderContextReferenceContentSource: ContextReferenceContent
     }
     
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
-        return ContextControllerReferenceViewInfo(referenceView: self.sourceNode.view, contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceNode.view, contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }

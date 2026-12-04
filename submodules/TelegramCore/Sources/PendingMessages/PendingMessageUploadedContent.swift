@@ -1,6 +1,6 @@
 import Foundation
 import Postbox
-import TelegramApi
+internal import TelegramApi
 import SwiftSignalKit
 import CryptoUtils
 
@@ -11,6 +11,7 @@ enum PendingMessageUploadedContent {
     case chatContextResult(OutgoingChatContextResultMessageAttribute)
     case secretMedia(Api.InputEncryptedFile, Int64, SecretFileEncryptionKey)
     case messageScreenshot
+    case richMessage(Api.InputRichMessage)
 }
 
 enum PendingMessageReuploadInfo {
@@ -49,6 +50,68 @@ enum PendingMessageUploadedContentType {
     case none
     case text
     case media
+}
+
+enum UploadedRichMedia {
+    case photo(Api.InputPhoto, cloudId: Int64)
+    case document(Api.InputDocument, cloudId: Int64)
+
+    var cloudId: Int64 {
+        switch self {
+        case let .photo(_, cloudId), let .document(_, cloudId):
+            return cloudId
+        }
+    }
+}
+
+/// `users`: `apiInputRichMessageUsers(instantPage, …)`, the users the page refers to by id.
+func assembleInputRichMessage(instantPage: InstantPage, uploadedMedia: [MediaId: UploadedRichMedia], users: [Api.InputUser]) -> Api.InputRichMessage {
+    var remap: [MediaId: Int64] = [:]
+    for (mediaId, uploaded) in uploadedMedia {
+        remap[mediaId] = uploaded.cloudId
+    }
+
+    let blocks = instantPage.blocks.compactMap { $0.apiInputBlock(mediaIdRemap: remap) }
+
+    // Deterministic order (by MediaId) for the photos/documents arrays.
+    let sortedMedia = uploadedMedia.sorted(by: { lhs, rhs in
+        if lhs.key.namespace != rhs.key.namespace {
+            return lhs.key.namespace < rhs.key.namespace
+        }
+        return lhs.key.id < rhs.key.id
+    })
+    var photos: [Api.InputPhoto] = []
+    var documents: [Api.InputDocument] = []
+    for (_, uploaded) in sortedMedia {
+        switch uploaded {
+        case let .photo(inputPhoto, _):
+            photos.append(inputPhoto)
+        case let .document(inputDocument, _):
+            documents.append(inputDocument)
+        }
+    }
+
+    var flags: Int32 = 0
+    if instantPage.rtl {
+        flags |= (1 << 0)
+    }
+    if !photos.isEmpty {
+        flags |= (1 << 2)
+    }
+    if !documents.isEmpty {
+        flags |= (1 << 3)
+    }
+    if !users.isEmpty {
+        flags |= (1 << 4)
+    }
+
+    return Api.InputRichMessage.inputRichMessage(Api.InputRichMessage.Cons_inputRichMessage(
+        flags: flags,
+        blocks: blocks,
+        photos: photos.isEmpty ? nil : photos,
+        documents: documents.isEmpty ? nil : documents,
+        users: users.isEmpty ? nil : users
+    ))
 }
 
 enum PendingMessageUploadError {
@@ -131,6 +194,10 @@ func messageContentToUpload(accountPeerId: PeerId, network: Network, postbox: Po
         |> castError(PendingMessageUploadError.self), .text)
     } else if let media = media.first, let mediaResult = mediaContentToUpload(accountPeerId: accountPeerId, network: network, postbox: postbox, auxiliaryMethods: auxiliaryMethods, transformOutgoingMessageMedia: transformOutgoingMessageMedia, messageMediaPreuploadManager: messageMediaPreuploadManager, revalidationContext: revalidationContext, forceReupload: forceReupload, isGrouped: isGrouped, passFetchProgress: passFetchProgress, forceNoBigParts: forceNoBigParts, peerId: peerId, media: media, text: text, autoremoveMessageAttribute: autoremoveMessageAttribute, autoclearMessageAttribute: autoclearMessageAttribute, messageId: messageId, attributes: attributes, mediaReference: mediaReference, explicitPartialReference: explicitPartialReference) {
         return .signal(mediaResult, .media)
+    } else if peerId.namespace != Namespaces.Peer.SecretChat,
+              let richAttribute = attributes.first(where: { $0 is RichTextMessageAttribute }) as? RichTextMessageAttribute,
+              !richAttribute.instantPage.rawMedia.isEmpty {
+        return .signal(richMessageContentToUpload(network: network, postbox: postbox, auxiliaryMethods: auxiliaryMethods, messageMediaPreuploadManager: messageMediaPreuploadManager, forceReupload: forceReupload, peerId: peerId, instantPage: richAttribute.instantPage), .media)
     } else {
         return .signal(.single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .text(text), reuploadInfo: nil, cacheReferenceKey: nil))), .text)
     }
@@ -345,11 +412,25 @@ func mediaContentToUpload(accountPeerId: PeerId, network: Network, postbox: Post
         if poll.deadlineDate != nil {
             pollFlags |= 1 << 5
         }
-        if poll.openAnswers { pollFlags |= 1 << 6 }
-        if poll.revotingDisabled { pollFlags |= 1 << 7 }
-        if poll.shuffleAnswers { pollFlags |= 1 << 8 }
-        if poll.hideResultsUntilClose { pollFlags |= 1 << 9 }
-
+        if poll.openAnswers {
+            pollFlags |= 1 << 6
+        }
+        if poll.revotingDisabled {
+            pollFlags |= 1 << 7
+        }
+        if poll.shuffleAnswers {
+            pollFlags |= 1 << 8
+        }
+        if poll.hideResultsUntilClose {
+            pollFlags |= 1 << 9
+        }
+        if poll.restrictToSubscribers {
+            pollFlags |= 1 << 11
+        }
+        if !poll.countries.isEmpty {
+            pollFlags |= 1 << 12
+        }
+        
         var mappedSolution: String?
         var mappedSolutionEntities: [Api.MessageEntity]?
         if let solution = poll.results.solution {
@@ -376,7 +457,24 @@ func mediaContentToUpload(accountPeerId: PeerId, network: Network, postbox: Post
         if solutionInputMedia != nil {
             pollMediaFlags |= 1 << 2
         }
-        let inputPoll = Api.InputMedia.inputMediaPoll(.init(flags: pollMediaFlags, poll: .poll(.init(id: 0, flags: pollFlags, question: .textWithEntities(.init( text: poll.text, entities: apiEntitiesFromMessageTextEntities(poll.textEntities, associatedPeers: SimpleDictionary()) )), answers: apiAnswers, closePeriod: poll.deadlineTimeout, closeDate: poll.deadlineDate, hash: 0)), correctAnswers: correctAnswers, attachedMedia: attachedInputMedia, solution: mappedSolution, solutionEntities: mappedSolutionEntities, solutionMedia: solutionInputMedia))
+        let inputPoll = Api.InputMedia.inputMediaPoll(.init(
+            flags: pollMediaFlags,
+            poll: .poll(.init(
+                id: 0,
+                flags: pollFlags,
+                question: .textWithEntities(.init( text: poll.text, entities: apiEntitiesFromMessageTextEntities(poll.textEntities, associatedPeers: SimpleDictionary()) )),
+                answers: apiAnswers,
+                closePeriod: poll.deadlineTimeout,
+                closeDate: poll.deadlineDate,
+                countriesIso2: poll.countries,
+                hash: 0
+            )),
+            correctAnswers: correctAnswers,
+            attachedMedia: attachedInputMedia,
+            solution: mappedSolution,
+            solutionEntities: mappedSolutionEntities,
+            solutionMedia: solutionInputMedia
+        ))
         return .single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .media(inputPoll, text), reuploadInfo: nil, cacheReferenceKey: nil)))
     } else if let todo = media as? TelegramMediaTodo {
         var flags: Int32 = 0
@@ -388,6 +486,10 @@ func mediaContentToUpload(accountPeerId: PeerId, network: Network, postbox: Post
         }
         let inputTodo = Api.InputMedia.inputMediaTodo(.init(todo: .todoList(.init(flags: flags, title: .textWithEntities(.init(text: todo.text, entities: apiEntitiesFromMessageTextEntities(todo.textEntities, associatedPeers: SimpleDictionary()))), list: todo.items.map { $0.apiItem }))))
         return .single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .media(inputTodo, text), reuploadInfo: nil, cacheReferenceKey: nil)))
+    } else if let widget = media as? TelegramMediaWidget, let html = widget.html() {
+        // The 2026-10-27 schema: the states are TL strings (the widget keeps their UTF-8), public_data flags.2, chat_data flags.3.
+        let inputWidget = Api.InputMedia.inputMediaWidget(.init(flags: (widget.publicData == nil ? 0 : 1 << 2) | (widget.chatData == nil ? 0 : 1 << 3), width: widget.width, height: widget.height, html: html, publicData: widget.publicData.map { String(decoding: $0, as: UTF8.self) }, chatData: widget.chatData.map { String(decoding: $0, as: UTF8.self) }))
+        return .single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .media(inputWidget, text), reuploadInfo: nil, cacheReferenceKey: nil)))
     } else if let dice = media as? TelegramMediaDice {
         if let tonAmount = dice.tonAmount {
             let seedBytes = malloc(32)!
@@ -427,13 +529,188 @@ func mediaContentToUpload(accountPeerId: PeerId, network: Network, postbox: Post
     }
 }
 
-private enum PredownloadedResource {
+private enum RichMediaUploadStep {
+    case progress(Float)
+    case done(MediaId, UploadedRichMedia)
+}
+
+/// Cloud `Media` -> the wire form a rich message references it by.
+private func uploadedRichMedia(from cloudMedia: Media) -> UploadedRichMedia? {
+    if let image = cloudMedia as? TelegramMediaImage,
+       let reference = image.reference,
+       case let .cloud(id, accessHash, maybeFileReference) = reference,
+       let fileReference = maybeFileReference {
+        let inputPhoto = Api.InputPhoto.inputPhoto(.init(id: id, accessHash: accessHash, fileReference: Buffer(data: fileReference)))
+        return .photo(inputPhoto, cloudId: id)
+    }
+    if let file = cloudMedia as? TelegramMediaFile,
+       let resource = file.resource as? CloudDocumentMediaResource,
+       let fileReference = resource.fileReference {
+        let inputDocument = Api.InputDocument.inputDocument(.init(id: resource.fileId, accessHash: resource.accessHash, fileReference: Buffer(data: fileReference)))
+        return .document(inputDocument, cloudId: resource.fileId)
+    }
+    return nil
+}
+
+func richMessageContentToUpload(
+    network: Network,
+    postbox: Postbox,
+    auxiliaryMethods: AccountAuxiliaryMethods,
+    messageMediaPreuploadManager: MessageMediaPreuploadManager,
+    forceReupload: Bool,
+    peerId: PeerId,
+    instantPage: InstantPage
+) -> Signal<PendingMessageUploadedContentResult, PendingMessageUploadError> {
+    // Stable order so progress + arrays are deterministic.
+    let entries: [(MediaId, Media)] = instantPage.rawMedia.sorted(by: { lhs, rhs in
+        if lhs.key.namespace != rhs.key.namespace {
+            return lhs.key.namespace < rhs.key.namespace
+        }
+        return lhs.key.id < rhs.key.id
+    }).map { ($0.key, $0.value) }
+
+    var stepSignals: [Signal<RichMediaUploadStep, PendingMessageUploadError>] = []
+    // Media ids for the signals actually enqueued, in the same order as stepSignals
+    // (entries may include non-image/non-file values that produce no step).
+    var stepMediaIds: [MediaId] = []
+
+    for (mediaId, media) in entries {
+        // A forced re-upload must reuse NOTHING: not a parked result, and not the cloud reference we
+        // are holding — `forceReupload` is set by PendingMessageManager's FILEREF_INVALID /
+        // FILE_REFERENCE_*_EXPIRED retry, so that reference is exactly what the server just rejected.
+        // Taking the already-cloud fast path here would resend it, and `forcedReuploadOnce` allows
+        // only one retry, so the send would fail permanently. Cloud promotion makes this reachable in
+        // ordinary use: every pre-uploaded medium becomes cloud media inside a draft that may sit for
+        // a long time before it is sent.
+        if forceReupload {
+            messageMediaPreuploadManager.evictMedia(id: mediaId)
+        }
+        // Already-cloud media — IMAGE OR FILE — is referenced directly: no upload, no registry.
+        //
+        // `uploadedRichMedia` returns non-nil exactly when a medium already carries a usable cloud
+        // reference, which is precisely the right question here. Do NOT gate this on
+        // `isPreuploadableMedia`: that answers a DIFFERENT question ("is this worth pre-uploading?"),
+        // and it answers `false` for already-cloud media. Routing a promoted medium into `mediaSignal`
+        // therefore fails it outright — which is what broke sending after a successful pre-upload,
+        // because cloud promotion turns every attached image into exactly this case.
+        if !forceReupload, let uploaded = uploadedRichMedia(from: media) {
+            stepSignals.append(.single(.done(mediaId, uploaded)))
+            stepMediaIds.append(mediaId)
+            continue
+        }
+        // Media that is neither image nor file is ignored (no block can reference it).
+        guard media is TelegramMediaImage || media is TelegramMediaFile else {
+            continue
+        }
+        // Create-or-join. If a pre-upload is already running for this MediaId, this inherits its
+        // progress and awaits its result rather than starting a second transfer.
+        let signal = messageMediaPreuploadManager.mediaSignal(network: network, postbox: postbox, peerId: peerId, media: media, forceReupload: forceReupload)
+        |> castError(PendingMessageUploadError.self)
+        |> mapToSignal { state -> Signal<RichMediaUploadStep, PendingMessageUploadError> in
+            switch state {
+            case let .progress(value):
+                return .single(.progress(value))
+            case let .done(cloudMedia):
+                guard let uploaded = uploadedRichMedia(from: cloudMedia._asMedia()) else {
+                    return .fail(.generic)
+                }
+                return .single(.done(mediaId, uploaded))
+            case .failed:
+                return .fail(.generic)
+            }
+        }
+        stepSignals.append(signal)
+        stepMediaIds.append(mediaId)
+    }
+
+    // The users the page refers to by id, for `inputRichMessage.users`.
+    let users = postbox.transaction { transaction -> [Api.InputUser] in
+        return apiInputRichMessageUsers(instantPage, peer: transaction.getPeer)
+    }
+    |> castError(PendingMessageUploadError.self)
+
+    if stepSignals.isEmpty {
+        // No uploadable media after all — assemble with an empty map (acts like media-less).
+        return users
+        |> map { users -> PendingMessageUploadedContentResult in
+            return .content(PendingMessageUploadedContentAndReuploadInfo(content: .richMessage(assembleInputRichMessage(instantPage: instantPage, uploadedMedia: [:], users: users)), reuploadInfo: nil, cacheReferenceKey: nil))
+        }
+    }
+
+    return combineLatest(users, combineLatest(stepSignals))
+    |> map { users, steps -> PendingMessageUploadedContentResult in
+        var uploadedMedia: [MediaId: UploadedRichMedia] = [:]
+        var mediaProgress: [MediaId: Float] = [:]
+        var progressSum: Float = 0.0
+        for (index, step) in steps.enumerated() {
+            let mediaId = stepMediaIds[index]
+            switch step {
+            case let .progress(value):
+                progressSum += value
+                mediaProgress[mediaId] = value
+            case let .done(doneId, uploaded):
+                uploadedMedia[doneId] = uploaded
+                progressSum += 1.0
+                mediaProgress[mediaId] = 1.0
+            }
+        }
+        if uploadedMedia.count == steps.count {
+            return .content(PendingMessageUploadedContentAndReuploadInfo(content: .richMessage(assembleInputRichMessage(instantPage: instantPage, uploadedMedia: uploadedMedia, users: users)), reuploadInfo: nil, cacheReferenceKey: nil))
+        } else {
+            let normalized = progressSum / Float(steps.count)
+            return .progress(PendingMessageUploadedContentProgress(progress: normalized, mediaProgress: mediaProgress))
+        }
+    }
+}
+
+// Resolves a rich attribute to its `Api.InputRichMessage`, uploading inline media via the reused
+// `richMessageContentToUpload` routine. Already-cloud media short-circuits (no network round-trip).
+// `nil` richText, secret chats, media-less rich, and upload failure fall back to the media-less
+// serializer (`apiInputRichMessage(users:)`) so the send/edit still proceeds. Emits exactly once (`take(1)`):
+// callers wrap this in `mapToSignal { ... <network request> }`, so a second emission would re-issue it.
+func uploadedRichMessage(
+    network: Network,
+    postbox: Postbox,
+    auxiliaryMethods: AccountAuxiliaryMethods,
+    messageMediaPreuploadManager: MessageMediaPreuploadManager,
+    forceReupload: Bool,
+    peerId: PeerId,
+    richText: RichTextMessageAttribute?
+) -> Signal<Api.InputRichMessage?, NoError> {
+    guard let richText else {
+        return .single(nil)
+    }
+    let mediaLess: Signal<Api.InputRichMessage?, NoError> = postbox.transaction { transaction -> Api.InputRichMessage? in
+        return richText.apiInputRichMessage(users: apiInputRichMessageUsers(richText.instantPage, peer: transaction.getPeer))
+    }
+    if peerId.namespace == Namespaces.Peer.SecretChat || richText.instantPage.rawMedia.isEmpty {
+        return mediaLess
+    }
+    return richMessageContentToUpload(network: network, postbox: postbox, auxiliaryMethods: auxiliaryMethods, messageMediaPreuploadManager: messageMediaPreuploadManager, forceReupload: forceReupload, peerId: peerId, instantPage: richText.instantPage)
+    |> mapToSignal { result -> Signal<Api.InputRichMessage?, PendingMessageUploadError> in
+        switch result {
+        case let .content(content):
+            if case let .richMessage(assembled) = content.content {
+                return .single(assembled)
+            }
+            return mediaLess |> castError(PendingMessageUploadError.self)
+        case .progress:
+            return .complete()
+        }
+    }
+    |> take(1)
+    |> `catch` { _ -> Signal<Api.InputRichMessage?, NoError> in
+        return mediaLess
+    }
+}
+
+enum PredownloadedResource {
     case localReference(CachedSentMediaReferenceKey?)
     case media(Media, CachedSentMediaReferenceKey?)
     case none
 }
 
-private func maybePredownloadedImageResource(postbox: Postbox, peerId: PeerId, resource: MediaResource, forceRefresh: Bool) -> Signal<PredownloadedResource, PendingMessageUploadError> {
+func maybePredownloadedImageResource(postbox: Postbox, peerId: PeerId, resource: MediaResource, forceRefresh: Bool) -> Signal<PredownloadedResource, PendingMessageUploadError> {
     if peerId.namespace == Namespaces.Peer.SecretChat {
         return .single(.none)
     }
@@ -441,7 +718,7 @@ private func maybePredownloadedImageResource(postbox: Postbox, peerId: PeerId, r
     return Signal<Signal<PredownloadedResource, PendingMessageUploadError>, PendingMessageUploadError> { subscriber in
         let data = postbox.mediaBox.resourceData(resource, option: .complete(waitUntilFetchStatus: false)).start(next: { data in
             if data.complete {
-                if data.size < 5 * 1024 * 1024, let fileData = try? Data(contentsOf: URL(fileURLWithPath: data.path), options: .mappedRead) {
+                if data.size < 5 * 1024 * 1024, let fileData = data.read() {
                     let md5 = IncrementalMD5()
                     fileData.withUnsafeBytes { rawBytes -> Void in
                         let bytes = rawBytes.baseAddress!.assumingMemoryBound(to: Int8.self)
@@ -526,7 +803,7 @@ private func maybePredownloadedFileResource(postbox: Postbox, auxiliaryMethods: 
     |> mapError { _ -> PendingMessageUploadError in }
 }
 
-private func maybeCacheUploadedResource(postbox: Postbox, key: CachedSentMediaReferenceKey?, result: PendingMessageUploadedContentResult, media: Media) -> Signal<PendingMessageUploadedContentResult, PendingMessageUploadError> {
+func maybeCacheUploadedResource(postbox: Postbox, key: CachedSentMediaReferenceKey?, result: PendingMessageUploadedContentResult, media: Media) -> Signal<PendingMessageUploadedContentResult, PendingMessageUploadError> {
     if let key = key {
         return postbox.transaction { transaction -> PendingMessageUploadedContentResult in
             storeCachedSentMediaReference(transaction: transaction, key: key, media: media)
@@ -891,101 +1168,23 @@ private enum UploadedMediaFileAndThumbnail {
 }
 
 private func uploadedMediaPhotoVideoContent(network: Network, postbox: Postbox, messageMediaPreuploadManager: MessageMediaPreuploadManager, peerId: PeerId, file: TelegramMediaFile) -> Signal<UploadedMediaPhotoVideoResult, PendingMessageUploadError> {
-    var hintFileIsLarge = false
-    var hintSize: Int64?
-    if let size = file.size {
-        hintSize = size
-    } else if let resource = file.resource as? LocalFileReferenceMediaResource, let size = resource.size {
-        hintSize = size
-    }
-    
-    loop: for attribute in file.attributes {
-        switch attribute {
-        case .hintFileIsLarge:
-            hintFileIsLarge = true
-            break loop
-        default:
-            break
-        }
-    }
-    
-    let fileReference: AnyMediaReference
-    if let partialReference = file.partialReference {
-        fileReference = partialReference.mediaReference(file)
-    } else {
-        fileReference = .standalone(media: file)
-    }
-    
-    return messageMediaPreuploadManager.upload(
-        network: network,
-        postbox: postbox,
-        source: .resource(fileReference.resourceReference(file.resource)),
-        encrypt: false,
-        tag: TelegramMediaResourceFetchTag(statsCategory: .video, userContentType: .video),
-        hintFileSize: hintSize,
-        hintFileIsLarge: hintFileIsLarge,
-        forceNoBigParts: false
-    )
-    |> mapError { _ -> PendingMessageUploadError in
-        return .generic
-    }
-    |> mapToSignal { result -> Signal<UploadedMediaPhotoVideoResult, PendingMessageUploadError> in
-        switch result {
-        case let .progress(progress):
-            return .single(.progress(progress))
-        case let .inputFile(inputFile):
-            return postbox.transaction { transaction -> Api.InputPeer? in
-                return transaction.getPeer(peerId).flatMap(apiInputPeer)
+    // Delegates to the shared round trip so the pre-upload path and this one cannot drift.
+    return uploadFileToCloud(network: network, postbox: postbox, messageMediaPreuploadManager: messageMediaPreuploadManager, peerId: peerId, file: file)
+    |> mapToSignal { event -> Signal<UploadedMediaPhotoVideoResult, PendingMessageUploadError> in
+        switch event {
+        case let .progress(value):
+            return .single(.progress(value))
+        case let .done(media):
+            guard let cloudFile = media as? TelegramMediaFile,
+                  let resource = cloudFile.resource as? CloudDocumentMediaResource,
+                  let fileReference = resource.fileReference else {
+                return .fail(.generic)
             }
-            |> mapError { _ -> PendingMessageUploadError in
-            }
-            |> mapToSignal { inputPeer -> Signal<UploadedMediaPhotoVideoResult, PendingMessageUploadError> in
-                guard let inputPeer else {
-                    return .fail(.generic)
-                }
-                
-                return network.request(Api.functions.messages.uploadMedia(
-                    flags: 0,
-                    businessConnectionId: nil,
-                    peer: inputPeer,
-                    media: .inputMediaUploadedDocument(.init(
-                        flags: 0,
-                        file: inputFile,
-                        thumb: nil,
-                        mimeType: file.mimeType,
-                        attributes: inputDocumentAttributesFromFileAttributes(file.attributes),
-                        stickers: nil,
-                        videoCover: nil,
-                        videoTimestamp: nil,
-                        ttlSeconds: nil
-                    ))
-                ))
-                |> mapError { _ -> PendingMessageUploadError in
-                    return .generic
-                }
-                |> mapToSignal { result -> Signal<UploadedMediaPhotoVideoResult, PendingMessageUploadError> in
-                    switch result {
-                    case let .messageMediaDocument(messageMediaDocumentData):
-                        let (document, altDocuments) = (messageMediaDocumentData.document, messageMediaDocumentData.altDocuments)
-                        if let document = document,
-                           let mediaFile = telegramMediaFileFromApiDocument(document, altDocuments: altDocuments),
-                           let resource = mediaFile.resource as? CloudDocumentMediaResource,
-                           let fileReference = resource.fileReference {
-                            return .single(.inputDocument(.inputDocument(.init(
-                                id: resource.fileId,
-                                accessHash: resource.accessHash,
-                                fileReference: Buffer(data: fileReference)
-                            ))))
-                        } else {
-                            return .fail(.generic)
-                        }
-                    default:
-                        return .fail(.generic)
-                    }
-                }
-            }
-        case .inputSecretFile:
-            return .fail(.generic)
+            return .single(.inputDocument(.inputDocument(.init(
+                id: resource.fileId,
+                accessHash: resource.accessHash,
+                fileReference: Buffer(data: fileReference)
+            ))))
         }
     }
 }

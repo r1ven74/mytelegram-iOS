@@ -3,11 +3,11 @@ import UIKit
 import Display
 import AccountContext
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import SettingsUI
 import PeerInfoStoryGridScreen
 import CallListUI
+import ContactListUI
 import PassportUI
 import AccountUtils
 import OverlayStatusController
@@ -16,6 +16,8 @@ import TelegramPresentationData
 import PresentationDataUtils
 import PasswordSetupUI
 import InstantPageCache
+import WalletContext
+import UndoUI
 
 extension PeerInfoScreenNode {
     func openSettings(section: PeerInfoSettingsSection) {
@@ -39,7 +41,12 @@ extension PeerInfoScreenNode {
                 
                 var animated = true
                 if let validLayout = strongSelf.validLayout?.0, case .regular = validLayout.metrics.widthClass {
-                    animated = false
+                    switch c.navigationPresentation {
+                    case .default, .master:
+                        animated = false
+                    case .modal, .flatModal, .standaloneModal, .standaloneFlatModal, .modalInLargeLayout, .modalInCompactLayout:
+                        break
+                    }
                 }
                 navigationController.setViewControllers(updatedControllers, animated: animated)
             }
@@ -48,22 +55,24 @@ extension PeerInfoScreenNode {
         case .avatar:
             self.controller?.openAvatarForEditing()
         case .edit:
-            self.headerNode.navigationButtonContainer.performAction?(.edit, nil, nil)
+            self.performNavigationButtonAction?(.edit, nil, nil)
         case .proxy:
             self.controller?.push(proxySettingsController(context: self.context))
         case .profile:
-            self.controller?.push(PeerInfoScreenImpl(
-                context: self.context,
-                updatedPresentationData: self.controller?.updatedPresentationData,
-                peerId: self.context.account.peerId,
-                avatarInitiallyExpanded: false,
-                isOpenedFromChat: false,
-                nearbyPeerDistance: nil,
-                reactionSourceMessageId: nil,
-                callMessages: [],
-                isMyProfile: true,
-                profileGiftsContext: self.data?.profileGiftsContext
-            ))
+            // My Profile through the profile factory like every other entry (Profile v2, slice 7b): it no longer reuses
+            // Settings' gifts context, which today's reset and reloaded under Settings' header (O §11 #3).
+            guard let peer = self.data?.peer else {
+                return
+            }
+            let context = self.context
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    return
+                }
+                context.sharedContext.pushPeerInfoController(context: context, updatedPresentationData: self.controller?.updatedPresentationData, peer: peer, mode: .myProfile, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil, source: self.controller, push: { [weak self] controller in
+                    self?.controller?.push(controller)
+                })
+            }
         case .stories:
             push(PeerInfoStoryGridScreen(context: self.context, peerId: self.context.account.peerId, scope: .saved))
         case .savedMessages:
@@ -78,6 +87,8 @@ extension PeerInfoScreenNode {
             })
         case .recentCalls:
             push(CallListController(context: context, mode: .navigation))
+        case .contacts:
+            push(ContactsController(context: context, mode: .navigation))
         case .devices:
             let _ = (self.activeSessionsContextAndCount.get()
             |> take(1)
@@ -174,7 +185,7 @@ extension PeerInfoScreenNode {
         case .watch:
             push(watchSettingsController(context: self.context))
         case .support:
-            let supportPeer = Promise<PeerId?>()
+            let supportPeer = Promise<EnginePeer.Id?>()
             supportPeer.set(context.engine.peers.supportPeerId())
             
             self.controller?.present(textAlertController(context: self.context, updatedPresentationData: self.controller?.updatedPresentationData, title: nil, text: self.presentationData.strings.Settings_FAQ_Intro, actions: [
@@ -198,7 +209,7 @@ extension PeerInfoScreenNode {
             guard let controller = self.controller, !controller.presentAccountFrozenInfoIfNeeded() else {
                 return
             }
-            if let user = self.data?.peer as? TelegramUser, let phoneNumber = user.phone {
+            if case let .user(user) = self.data?.peer, let phoneNumber = user.phone {
                 let introController = PrivacyIntroController(context: self.context, mode: .changePhoneNumber(phoneNumber), proceedAction: { [weak self] in
                     if let strongSelf = self, let navigationController = strongSelf.controller?.navigationController as? NavigationController {
                         navigationController.replaceTopController(ChangePhoneNumberController(context: strongSelf.context), animated: true)
@@ -251,7 +262,7 @@ extension PeerInfoScreenNode {
                 }
             })
         case .logout:
-            if let user = self.data?.peer as? TelegramUser, let phoneNumber = user.phone {
+            if case let .user(user) = self.data?.peer, let phoneNumber = user.phone {
                 if let controller = self.controller, let navigationController = controller.navigationController as? NavigationController {
                     self.controller?.push(logoutOptionsController(context: self.context, navigationController: navigationController, canAddAccounts: true, phoneNumber: phoneNumber))
                 }
@@ -296,6 +307,33 @@ extension PeerInfoScreenNode {
             if let tonContext = self.controller?.tonContext {
                 push(self.context.sharedContext.makeStarsTransactionsScreen(context: self.context, starsContext: tonContext))
             }
+        case .wallet:
+            guard WalletConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 }).isAvailable else {
+                // `wallet_available` can be stale (the `updateConfig` that turns it on is not replayed to an app that
+                // was offline, and the periodic refresh is hourly), so the server is asked once before saying so.
+                if self.isRefreshingWalletAvailability {
+                    return
+                }
+                self.isRefreshingWalletAvailability = true
+                let _ = (self.context.engine.accountData.refreshedAppConfiguration()
+                |> map(Optional.init)
+                |> timeout(5.0, queue: Queue.mainQueue(), alternate: .single(nil))
+                |> deliverOnMainQueue).start(next: { [weak self] appConfiguration in
+                    guard let self else {
+                        return
+                    }
+                    self.isRefreshingWalletAvailability = false
+                    if let appConfiguration, WalletConfiguration.with(appConfiguration: appConfiguration).isAvailable {
+                        // The context's own copy follows the stored one asynchronously.
+                        let _ = self.context.currentAppConfiguration.swap(appConfiguration)
+                        push(self.context.sharedContext.makeWalletScreen(context: self.context))
+                    } else {
+                        self.controller?.present(UndoOverlayController(presentationData: self.presentationData, content: .info(title: nil, text: self.presentationData.strings.Wallet_Unavailable, timeout: nil, customUndoText: nil), action: { _ in return false }), in: .window(.root))
+                    }
+                })
+                return
+            }
+            push(self.context.sharedContext.makeWalletScreen(context: self.context))
         }
     }
 

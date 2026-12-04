@@ -168,7 +168,7 @@ extension VideoChatScreenComponent.View {
             for peer in displayAsPeers {
                 if peer.peer.id == callState.myPeerId {
                     let avatarSize = CGSize(width: 28.0, height: 28.0)
-                    items.append(.action(ContextMenuActionItem(text: environment.strings.VoiceChat_DisplayAs, textLayout: .secondLineWithValue(EnginePeer(peer.peer).displayTitle(strings: environment.strings, displayOrder: currentCall.accountContext.sharedContext.currentPresentationData.with({ $0 }).nameDisplayOrder)), icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: avatarSize, signal: peerAvatarCompleteImage(account: currentCall.accountContext.account, peer: EnginePeer(peer.peer), size: avatarSize)), action: { [weak self] c, _ in
+                    items.append(.action(ContextMenuActionItem(text: environment.strings.VoiceChat_DisplayAs, textLayout: .secondLineWithValue(peer.peer.displayTitle(strings: environment.strings, displayOrder: currentCall.accountContext.sharedContext.currentPresentationData.with({ $0 }).nameDisplayOrder)), icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: avatarSize, signal: peerAvatarCompleteImage(account: currentCall.accountContext.account, peer: peer.peer, size: avatarSize)), action: { [weak self] c, _ in
                         guard let self else {
                             return
                         }
@@ -357,6 +357,31 @@ extension VideoChatScreenComponent.View {
             })))
         }
         
+        if let captionsController = self.captionsController {
+            let isCaptionsEnabled = captionsController.isEnabled
+            items.append(.action(ContextMenuActionItem(text: "Captions", textColor: .primary, textLayout: .secondLineWithValue(isCaptionsEnabled ? "On" : "Off"), icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Caption"), color: theme.actionSheet.primaryTextColor)
+            }, action: { [weak self] _, f in
+                f(.default)
+
+                guard let self else {
+                    return
+                }
+                self.captionsController?.setEnabled(!isCaptionsEnabled)
+            })))
+
+            let languageTitle = captionsController.localeIdentifier.flatMap { captionsController.languageTitle(for: $0) } ?? ""
+            items.append(.action(ContextMenuActionItem(text: "Captions language", textColor: .primary, textLayout: .secondLineWithValue(languageTitle), icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Translate"), color: theme.actionSheet.primaryTextColor)
+            }, action: { [weak self] c, _ in
+                guard let self else {
+                    c?.dismiss(completion: nil)
+                    return
+                }
+                c?.pushItems(items: self.contextMenuCaptionsLanguageItems())
+            })))
+        }
+
         if callState.isVideoEnabled && (callState.muteState?.canUnmute ?? true) {
             if currentCall.hasScreencast {
                 items.append(.action(ContextMenuActionItem(text: environment.strings.VoiceChat_StopScreenSharing, icon: { theme in
@@ -370,9 +395,18 @@ extension VideoChatScreenComponent.View {
                     currentCall.disableScreencast()
                 })))
             } else {
+                var presentCaptureKitPicker: (() -> Void)?
+                if currentCall.usesScreenCaptureKit {
+                    presentCaptureKitPicker = { [weak self] in
+                        guard let self, let currentCall = self.currentCall else {
+                            return
+                        }
+                        currentCall.presentScreencastCaptureKitPicker()
+                    }
+                }
                 items.append(.custom(VoiceChatShareScreenContextItem(context: currentCall.accountContext, text: environment.strings.VoiceChat_ShareScreen, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Call/Context Menu/ShareScreen"), color: theme.actionSheet.primaryTextColor)
-                }, action: { _, _ in }), false))
+                }, action: { _, _ in }, presentCaptureKitPicker: presentCaptureKitPicker), false))
             }
         }
 
@@ -548,7 +582,7 @@ extension VideoChatScreenComponent.View {
                     text = isScheduled ? environment.strings.VoiceChat_CancelConfirmationText : environment.strings.VoiceChat_EndConfirmationText
                 }
 
-                let alertController = textAlertController(context: currentCall.accountContext, forceTheme: environment.theme, title: title, text: text, actions: [TextAlertAction(type: .defaultAction, title: environment.strings.Common_Cancel, action: {}), TextAlertAction(type: .genericAction, title: isScheduled ? environment.strings.VoiceChat_CancelConfirmationEnd : environment.strings.VoiceChat_EndConfirmationEnd, action: {
+                let alertController = textAlertController(context: currentCall.accountContext, forceTheme: environment.theme, title: title, text: text, actions: [TextAlertAction(type: .genericAction, title: environment.strings.Common_Cancel, action: {}), TextAlertAction(type: .defaultDestructiveAction, title: isScheduled ? environment.strings.VoiceChat_CancelConfirmationEnd : environment.strings.VoiceChat_EndConfirmationEnd, action: {
                     action()
                 })])
                 environment.controller()?.present(alertController, in: .window(.root))
@@ -625,10 +659,10 @@ extension VideoChatScreenComponent.View {
         var isGroup = false
         if let displayAsPeers = self.displayAsPeers {
             for peer in displayAsPeers {
-                if peer.peer is TelegramGroup {
+                if case .legacyGroup = peer.peer {
                     isGroup = true
                     break
-                } else if let peer = peer.peer as? TelegramChannel, case .group = peer.info {
+                } else if case let .channel(channel) = peer.peer, case .group = channel.info {
                     isGroup = true
                     break
                 }
@@ -645,7 +679,7 @@ extension VideoChatScreenComponent.View {
                 if peer.peer.id.namespace == Namespaces.Peer.CloudUser {
                     subtitle = environment.strings.VoiceChat_PersonalAccount
                 } else if let subscribers = peer.subscribers {
-                    if let peer = peer.peer as? TelegramChannel, case .broadcast = peer.info {
+                    if case let .channel(channel) = peer.peer, case .broadcast = channel.info {
                         subtitle = environment.strings.Conversation_StatusSubscribers(subscribers)
                     } else {
                         subtitle = environment.strings.Conversation_StatusMembers(subscribers)
@@ -655,7 +689,7 @@ extension VideoChatScreenComponent.View {
                 let isSelected = peer.peer.id == myPeerId
                 let extendedAvatarSize = CGSize(width: 35.0, height: 35.0)
                 let theme = environment.theme
-                let avatarSignal = peerAvatarCompleteImage(account: groupCall.accountContext.account, peer: EnginePeer(peer.peer), size: avatarSize)
+                let avatarSignal = peerAvatarCompleteImage(account: groupCall.accountContext.account, peer: peer.peer, size: avatarSize)
                 |> map { image -> UIImage? in
                     if isSelected, let image = image {
                         return generateImage(extendedAvatarSize, rotatedContext: { size, context in
@@ -676,7 +710,7 @@ extension VideoChatScreenComponent.View {
                     }
                 }
                 
-                items.append(.action(ContextMenuActionItem(text: EnginePeer(peer.peer).displayTitle(strings: environment.strings, displayOrder: groupCall.accountContext.sharedContext.currentPresentationData.with({ $0 }).nameDisplayOrder), textLayout: subtitle.flatMap { .secondLineWithValue($0) } ?? .singleLine, icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: isSelected ? extendedAvatarSize : avatarSize, signal: avatarSignal), action: { [weak self] _, f in
+                items.append(.action(ContextMenuActionItem(text: peer.peer.displayTitle(strings: environment.strings, displayOrder: groupCall.accountContext.sharedContext.currentPresentationData.with({ $0 }).nameDisplayOrder), textLayout: subtitle.flatMap { .secondLineWithValue($0) } ?? .singleLine, icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: isSelected ? extendedAvatarSize : avatarSize, signal: avatarSignal), action: { [weak self] _, f in
                     f(.default)
                     
                     guard let self, case let .group(groupCall) = self.currentCall else {
@@ -696,6 +730,57 @@ extension VideoChatScreenComponent.View {
         return items
     }
     
+    /// The languages the captions' recogniser offers, loaded asynchronously; picking one switches captions to it
+    /// (downloading it first if needed).
+    private func contextMenuCaptionsLanguageItems() -> Signal<ContextController.Items, NoError> {
+        let backTitle = self.environment?.strings.Common_Back ?? "Back"
+        let captionsController = self.captionsController
+        let languages = Signal<[CaptionLanguageEntry], NoError> { subscriber in
+            guard let captionsController else {
+                subscriber.putNext([])
+                subscriber.putCompletion()
+                return EmptyDisposable
+            }
+            captionsController.listLanguages({ entries in
+                subscriber.putNext(entries)
+                subscriber.putCompletion()
+            })
+            return EmptyDisposable
+        }
+        return languages
+        |> deliverOnMainQueue
+        |> map { [weak self] entries -> ContextController.Items in
+            var items: [ContextMenuItem] = []
+            items.append(.action(ContextMenuActionItem(text: backTitle, icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Back"), color: theme.actionSheet.primaryTextColor)
+            }, iconPosition: .left, action: { (c, _) in
+                c?.popItems()
+            })))
+            items.append(.separator)
+
+            let currentIdentifier = self?.captionsController?.localeIdentifier
+            for entry in entries {
+                let isSelected = entry.identifier == currentIdentifier
+                let title = entry.isInstalled ? entry.title : "\(entry.title) (download)"
+                items.append(.action(ContextMenuActionItem(text: title, icon: { _ in
+                    if isSelected {
+                        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Check"), color: .white)
+                    } else {
+                        return UIImage()
+                    }
+                }, action: { [weak self] _, f in
+                    f(.default)
+
+                    guard let self else {
+                        return
+                    }
+                    self.captionsController?.setLocale(entry.identifier)
+                })))
+            }
+            return ContextController.Items(content: .list(items))
+        }
+    }
+
     private func contextMenuAudioItems() -> [ContextMenuItem] {
         guard let environment = self.environment else {
             return []

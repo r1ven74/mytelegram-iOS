@@ -30,6 +30,14 @@ private func drawFullCorner(context: CGContext, color: UIColor, at point: CGPoin
     }
 }
 
+private func isNextLineClosedByInset(last: CGRect, rect: CGRect, inset: CGFloat) -> Bool {
+    let gap = rect.minY - last.maxY
+    if gap < 0.0 || gap > inset * 2.0 {
+        return false
+    }
+    return rect.minX <= last.maxX + 1.0 && rect.maxX >= last.minX - 1.0
+}
+
 private func drawRectsImageContent(size: CGSize, context: CGContext, color: UIColor, rects: [CGRect], inset: CGFloat, outerRadius: CGFloat, innerRadius: CGFloat, stroke: Bool, strokeWidth: CGFloat, useModernPathCalculation: Bool, topLeft: CGPoint) {
     context.clear(CGRect(origin: CGPoint(), size: size))
     context.setFillColor(color.cgColor)
@@ -38,7 +46,12 @@ private func drawRectsImageContent(size: CGSize, context: CGContext, color: UICo
 
     if useModernPathCalculation {
         if rects.count == 1 {
-            let path = UIBezierPath(roundedRect: rects[0].offsetBy(dx: -topLeft.x, dy: -topLeft.y), cornerRadius: outerRadius).cgPath
+            // `inset` applies here exactly as it does in the multi-rect branch below. Omitting it
+            // drew a single-rect highlight `inset` tighter on every side than a multi-rect one in
+            // the same control — so a one-line selection or link sat 2pt inside its own text while
+            // a wrapped one hugged it, and a highlight paired with a `TextLoadingEffectView`
+            // (which uses the legacy path, where the inset always applied) visibly disagreed with it.
+            let path = UIBezierPath(roundedRect: rects[0].insetBy(dx: -inset, dy: -inset).offsetBy(dx: -topLeft.x, dy: -topLeft.y), cornerRadius: outerRadius).cgPath
             context.addPath(path)
 
             if stroke {
@@ -60,6 +73,23 @@ private func drawRectsImageContent(size: CGSize, context: CGContext, color: UICo
                 }
                 currentRects.removeAll()
             } else {
+                // The path-stitching loop below assumes consecutive rects in a group
+                // are adjacent (overlapping or sharing an edge). When they're disjoint
+                // — vertical gap, vertical inversion, or horizontal gap on the same
+                // line — it bridges them with a polygon perimeter that renders as a
+                // diagonal bridge across empty space. Split groups whenever the next
+                // rect doesn't intersect the last one (1pt slop in both axes matches
+                // the snap loop's adjacency test).
+                //
+                // A rect on the next line down is adjacent while its gap to the last
+                // one is closed by `inset`, which the loop below applies to both:
+                // text layouts report lines `ascent + descent` tall with a
+                // line-spacing gap between them, and splitting on that gap drew every
+                // line of a highlight or translation shimmer as its own pill.
+                if let last = currentRects.last, !last.insetBy(dx: -1.0, dy: -1.0).intersects(rect), !isNextLineClosedByInset(last: last, rect: rect, inset: inset) {
+                    combinedRects.append(currentRects)
+                    currentRects.removeAll()
+                }
                 currentRects.append(rect)
             }
         }
@@ -82,7 +112,7 @@ private func drawRectsImageContent(size: CGSize, context: CGContext, color: UICo
                         rects[i + 1].size.height = rects[i + 1].maxY - midY
                         hadChanges = true
                     }
-                    if rects[i].maxY >= rects[i + 1].minY && rects[i].insetBy(dx: 0.0, dy: 1.0).intersects(rects[i + 1]) {
+                    if rects[i].maxY >= rects[i + 1].minY && rects[i].insetBy(dx: 0.0, dy: -1.0).intersects(rects[i + 1]) {
                         if abs(rects[i].minX - rects[i + 1].minX) < minRadius {
                             let commonMinX = min(rects[i].origin.x, rects[i + 1].origin.x)
                             if rects[i].origin.x != commonMinX {
@@ -124,7 +154,7 @@ private func drawRectsImageContent(size: CGSize, context: CGContext, color: UICo
                 if rect.maxX == next.maxX {
                     context.addLine(to: CGPoint(x: next.maxX, y: next.midY))
                 } else {
-                    let nextRadius = min(outerRadius, floor(abs(rect.maxX - next.maxX) * 0.5))
+                    let nextRadius = min(outerRadius, ceil(abs(rect.maxX - next.maxX) * 0.5))
                     context.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - nextRadius))
                     if next.maxX > rect.maxX {
                         context.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.maxX + nextRadius, y: rect.maxY), radius: nextRadius)
@@ -151,7 +181,7 @@ private func drawRectsImageContent(size: CGSize, context: CGContext, color: UICo
                 if rect.minX == prev.minX {
                     context.addLine(to: CGPoint(x: prev.minX, y: prev.midY))
                 } else {
-                    let prevRadius = min(outerRadius, floor(abs(rect.minX - prev.minX) * 0.5))
+                    let prevRadius = min(outerRadius, ceil(abs(rect.minX - prev.minX) * 0.5))
                     context.addLine(to: CGPoint(x: rect.minX, y: rect.minY + prevRadius))
                     if rect.minX < prev.minX {
                         context.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.minX + prevRadius, y: rect.minY), radius: prevRadius)

@@ -1,7 +1,7 @@
 import Foundation
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 import MtProtoKit
 
 
@@ -124,12 +124,44 @@ public enum UpdateChannelAdminRightsError {
     case generic
     case addMemberError(AddChannelMemberError)
     case adminsTooMuch
+    /// The user is not a member, and the account may not invite them (CHAT_ADMIN_INVITE_REQUIRED).
+    case notMemberCannotInvite
+    /// USER_BLOCKED.
+    case userBlocked
+}
+
+// Maps a channels.editAdmin refusal to the case the admin editor can explain; only unknown errors stay .generic.
+func updateChannelAdminRightsError(errorDescription: String) -> UpdateChannelAdminRightsError {
+    switch errorDescription {
+    case "USER_NOT_MUTUAL_CONTACT":
+        return .addMemberError(.notMutualContact)
+    case "USER_PRIVACY_RESTRICTED":
+        return .addMemberError(.restricted(nil))
+    case "USER_CHANNELS_TOO_MUCH":
+        return .addMemberError(.tooMuchJoined)
+    case "USERS_TOO_MUCH":
+        return .addMemberError(.limitExceeded)
+    case "BOTS_TOO_MUCH":
+        return .addMemberError(.tooMuchBots)
+    case "BOT_GROUPS_BLOCKED":
+        return .addMemberError(.botDoesntSupportGroups)
+    case "USER_KICKED", "CHAT_ADMIN_BAN_REQUIRED":
+        return .addMemberError(.kicked)
+    case "CHAT_ADMIN_INVITE_REQUIRED":
+        return .notMemberCannotInvite
+    case "USER_BLOCKED":
+        return .userBlocked
+    case "ADMINS_TOO_MUCH":
+        return .adminsTooMuch
+    default:
+        return .generic
+    }
 }
 
 func _internal_fetchChannelParticipant(account: Account, peerId: PeerId, participantId: PeerId) -> Signal<ChannelParticipant?, NoError> {
     return account.postbox.transaction { transaction -> Signal<ChannelParticipant?, NoError> in
         if let peer = transaction.getPeer(peerId), let adminPeer = transaction.getPeer(participantId), let inputPeer = apiInputPeer(adminPeer) {
-            if let channel = peer as? TelegramChannel, let inputChannel = apiInputChannel(channel) {
+            if let inputChannel = apiInputChannel(peer) {
                 return account.network.request(Api.functions.channels.getParticipant(channel: inputChannel, participant: inputPeer))
                 |> map { result -> ChannelParticipant? in
                     switch result {
@@ -151,13 +183,23 @@ func _internal_fetchChannelParticipant(account: Account, peerId: PeerId, partici
 }
 
 func _internal_updateChannelAdminRights(account: Account, peerId: PeerId, adminId: PeerId, rights: TelegramChatAdminRights?, rank: String?) -> Signal<(ChannelParticipant?, RenderedChannelParticipant), UpdateChannelAdminRightsError> {
-    return _internal_fetchChannelParticipant(account: account, peerId: peerId, participantId: adminId)
+    let currentParticipant = account.postbox.transaction { transaction -> Signal<ChannelParticipant?, NoError> in
+        if let peer = transaction.getPeer(peerId), peer is TelegramCommunity {
+            return .single(nil)
+        } else {
+            return _internal_fetchChannelParticipant(account: account, peerId: peerId, participantId: adminId)
+        }
+    }
+    |> switchToLatest
+
+    return currentParticipant
     |> mapError { error -> UpdateChannelAdminRightsError in
     }
     |> mapToSignal { currentParticipant -> Signal<(ChannelParticipant?, RenderedChannelParticipant), UpdateChannelAdminRightsError> in
         return account.postbox.transaction { transaction -> Signal<(ChannelParticipant?, RenderedChannelParticipant), UpdateChannelAdminRightsError> in
             if let peer = transaction.getPeer(peerId), let adminPeer = transaction.getPeer(adminId), let inputUser = apiInputUser(adminPeer) {
-                if let channel = peer as? TelegramChannel, let inputChannel = apiInputChannel(channel) {
+                let isCommunity = peer is TelegramCommunity
+                if let inputChannel = apiInputChannel(peer) {
                     let updatedParticipant: ChannelParticipant
                     if let currentParticipant = currentParticipant, case let .member(_, invitedAt, currentAdminInfo, _, _, subscriptionUntilDate) = currentParticipant {
                         let adminInfo: ChannelParticipantAdminInfo?
@@ -193,6 +235,9 @@ func _internal_updateChannelAdminRights(account: Account, peerId: PeerId, adminI
                     |> map { [$0] }
                     |> `catch` { error -> Signal<[Api.Updates], UpdateChannelAdminRightsError> in
                         if error.errorDescription == "USER_NOT_PARTICIPANT" {
+                            if isCommunity {
+                                return .fail(.generic)
+                            }
                             return _internal_addChannelMember(account: account, peerId: peerId, memberId: adminId)
                             |> map { _ -> [Api.Updates] in
                                 return []
@@ -203,20 +248,12 @@ func _internal_updateChannelAdminRights(account: Account, peerId: PeerId, adminI
                             |> then(
                                 account.network.request(Api.functions.channels.editAdmin(flags: flags, channel: inputChannel, userId: inputUser, adminRights: rights?.apiAdminRights ?? .chatAdminRights(Api.ChatAdminRights.Cons_chatAdminRights(flags: 0)), rank: rank ?? ""))
                                 |> mapError { error -> UpdateChannelAdminRightsError in
-                                    return .generic
+                                    return updateChannelAdminRightsError(errorDescription: error.errorDescription)
                                 }
                                 |> map { [$0] }
                             )
-                        } else if error.errorDescription == "USER_NOT_MUTUAL_CONTACT" {
-                            return .fail(.addMemberError(.notMutualContact))
-                        } else if error.errorDescription == "USER_PRIVACY_RESTRICTED" {
-                            return .fail(.addMemberError(.restricted(nil)))
-                        } else if error.errorDescription == "USER_CHANNELS_TOO_MUCH" {
-                            return .fail(.addMemberError(.tooMuchJoined))
-                        } else if error.errorDescription == "ADMINS_TOO_MUCH" {
-                            return .fail(.adminsTooMuch)
                         }
-                        return .fail(.generic)
+                        return .fail(updateChannelAdminRightsError(errorDescription: error.errorDescription))
                     }
                     |> mapToSignal { result -> Signal<(ChannelParticipant?, RenderedChannelParticipant), UpdateChannelAdminRightsError> in
                         for updates in result {
@@ -248,18 +285,18 @@ func _internal_updateChannelAdminRights(account: Account, peerId: PeerId, adminI
                                     return cachedData
                                 }
                             })
-                            var peers: [PeerId: Peer] = [:]
+                            var peers: [EnginePeer.Id: EnginePeer] = [:]
                             var presences: [PeerId: PeerPresence] = [:]
-                            peers[adminPeer.id] = adminPeer
+                            peers[adminPeer.id] = EnginePeer(adminPeer)
                             if let presence = transaction.getPeerPresence(peerId: adminPeer.id) {
                                 presences[adminPeer.id] = presence
                             }
                             if case let .member(_, _, maybeAdminInfo, _, _, _) = updatedParticipant, let adminInfo = maybeAdminInfo {
                                 if let peer = transaction.getPeer(adminInfo.promotedBy) {
-                                    peers[peer.id] = peer
+                                    peers[peer.id] = EnginePeer(peer)
                                 }
                             }
-                            return (currentParticipant, RenderedChannelParticipant(participant: updatedParticipant, peer: adminPeer, peers: peers, presences: presences))
+                            return (currentParticipant, RenderedChannelParticipant(participant: updatedParticipant, peer: EnginePeer(adminPeer), peers: peers, presences: presences))
                         } |> mapError { _ -> UpdateChannelAdminRightsError in }
                     }
                 } else {

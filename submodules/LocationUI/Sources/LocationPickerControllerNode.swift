@@ -171,10 +171,9 @@ private enum LocationPickerEntry: Comparable, Identifiable {
                     if let coordinate = coordinate {
                         interaction?.sendLocation(coordinate, name, address?.withUpdated(street: nil))
                     }
-                }, highlighted: { highlighted in
-                    interaction?.updateSendActionHighlight(highlighted)
+                }, highlighted: { _ in
                 })
-            case let .location(_, title, subtitle, venue, queryId, resultId, coordinate, name, address, isTop):
+            case let .location(_, title, subtitle, venue, queryId, resultId, coordinate, name, address, _):
                 let icon: LocationActionListItemIcon
                 if let venue = venue {
                     icon = .venue(venue)
@@ -187,10 +186,7 @@ private enum LocationPickerEntry: Comparable, Identifiable {
                     } else if let coordinate {
                         interaction?.sendLocation(coordinate, name, address)
                     }
-                }, highlighted: { highlighted in
-                    if isTop {
-                        interaction?.updateSendActionHighlight(highlighted)
-                    }
+                }, highlighted: { _ in
                 })
             case let .liveLocation(_, title, subtitle, coordinate):
                 return LocationActionListItem(presentationData: ItemListPresentationData(presentationData), engine: engine, title: title, subtitle: subtitle, icon: .liveLocation, beginTimeAndTimeout: nil, action: {
@@ -361,7 +357,6 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
     
     private var sendButton: ComponentView<Empty>?
     
-    private let optionsNode: LocationOptionsNode
     private(set) var searchContainerNode: LocationSearchContainerNode?
     
     private var placeholderBackgroundNode: NavigationBackgroundNode?
@@ -381,6 +376,8 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
     
     private var validLayout: (layout: ContainerViewLayout, navigationHeight: CGFloat)?
     private var listOffset: CGFloat?
+    private var pinnedActionsBottomInset: CGFloat?
+    private var pinnedActionsHeight: CGFloat?
         
     var beganInteractiveDragging: () -> Void = {}
     var locationAccessDeniedUpdated: (Bool) -> Void = { _ in }
@@ -422,9 +419,7 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
             showPlacesInThisArea: interaction.showPlacesInThisArea
         )
         self.headerNode.mapNode.isRotateEnabled = false
-                
-        self.optionsNode = LocationOptionsNode(presentationData: presentationData, updateMapMode: interaction.updateMapMode)
-        
+                        
         self.shadeNode = ASDisplayNode()
         self.shadeNode.backgroundColor = self.presentationData.theme.list.plainBackgroundColor
         self.shadeNode.alpha = 0.0
@@ -443,7 +438,7 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
         
         self.addSubnode(self.listNode)
         self.addSubnode(self.headerNode)
-        //self.addSubnode(self.optionsNode)
+        
         self.listNode.addSubnode(self.emptyResultsTextNode)
         self.shadeNode.addSubnode(self.innerShadeNode)
         self.addSubnode(self.shadeNode)
@@ -531,7 +526,9 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
         )
         
         let venuesLocation: Signal<CLLocation?, NoError>
-        if let initialLocation = controller.initialLocation {
+        if !locationPickerVenuesEnabled {
+            venuesLocation = .single(nil)
+        } else if let initialLocation = controller.initialLocation {
             venuesLocation = .single(CLLocation(coordinate: initialLocation, altitude: 0.0, horizontalAccuracy: 1.0, verticalAccuracy: 1.0, timestamp: Date()))
         } else {
             venuesLocation = throttledUserLocation(userLocation)
@@ -715,8 +712,10 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                     entries.append(.liveLocation(presentationData.theme, presentationData.strings.Map_ShareLiveLocation, presentationData.strings.Map_ShareLiveLocationHelp, userLocation?.coordinate))
                 }
                 
-                entries.append(.header(presentationData.theme, presentationData.strings.Map_ChooseAPlace.uppercased()))
-                
+                if locationPickerVenuesEnabled {
+                    entries.append(.header(presentationData.theme, presentationData.strings.Map_ChooseAPlace.uppercased()))
+                }
+
                 let displayedVenues: [(TelegramMediaMap, String)]?
                 let queryId: Int64?
                 if foundVenues != nil || state.searchingVenuesAround {
@@ -742,7 +741,7 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                     if let attribution = attribution {
                         entries.append(.attribution(presentationData.theme, attribution))
                     }
-                } else {
+                } else if locationPickerVenuesEnabled {
                     for _ in 0 ..< 8 {
                         entries.append(.venue(presentationData.theme, nil, nil, nil, index))
                         index += 1
@@ -763,7 +762,8 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                 let previousUserLocation = previousUserLocation.swap(userLocation)
                 switch state.selectedLocation {
                     case .none:
-                        if let initialLocation = strongSelf.controller?.initialLocation {
+                        if strongSelf.headerNode.mapNode.isInteractiveGestureActive {
+                        } else if let initialLocation = strongSelf.controller?.initialLocation {
                             strongSelf.headerNode.mapNode.setMapCenter(coordinate: initialLocation, animated: false)
                         } else if let userLocation = userLocation {
                             strongSelf.headerNode.mapNode.setMapCenter(coordinate: userLocation.coordinate, isUserLocation: true, animated: previousUserLocation != nil)
@@ -789,7 +789,7 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                             strongSelf.headerNode.mapNode.switchToPicking(animated: false)
                         }
                     
-                        if address != nil {
+                        if locationPickerVenuesEnabled, address != nil {
                             if foundVenues == nil && !state.searchingVenuesAround {
                                 displayingPlacesButton = true
                             } else if let previousLocation = foundVenuesLocation {
@@ -1099,7 +1099,6 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
         self.backgroundColor = self.presentationData.theme.list.plainBackgroundColor
         self.listNode.backgroundColor = self.presentationData.theme.list.plainBackgroundColor
         self.headerNode.updatePresentationData(self.presentationData)
-        self.optionsNode.updatePresentationData(self.presentationData)
         self.shadeNode.backgroundColor = self.presentationData.theme.list.plainBackgroundColor
         self.innerShadeNode.backgroundColor = self.presentationData.theme.list.plainBackgroundColor
         self.searchContainerNode?.updatePresentationData(self.presentationData)
@@ -1138,6 +1137,10 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                 strongSelf.emptyResultsTextNode.attributedText = NSAttributedString(string: strongSelf.presentationData.strings.Map_NoPlacesNearby, font: Font.regular(15.0), textColor: strongSelf.presentationData.theme.list.itemSecondaryTextColor)
                 
                 strongSelf.layoutEmptyResultsPlaceholder(transition: .immediate)
+
+                if !locationPickerVenuesEnabled, strongSelf.measuredActionsHeight() != strongSelf.pinnedActionsHeight {
+                    strongSelf.requestLayout(transition: .immediate)
+                }
             }
         })
     }
@@ -1214,6 +1217,26 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
         return (self.state.selectedLocation.isCustom || self.state.forceSelection) && !self.state.searchingVenuesAround
     }
     
+    func liveLocationActionSourceView(extend: Bool) -> UIView? {
+        var result: UIView?
+        self.listNode.forEachItemNode { itemNode in
+            if result == nil, let itemNode = itemNode as? LocationActionListItemNode {
+                result = itemNode.liveLocationContextSourceView(extend: extend)
+            }
+        }
+        return result
+    }
+    
+    private func measuredActionsHeight() -> CGFloat {
+        var height: CGFloat = 0.0
+        self.listNode.forEachItemNode { itemNode in
+            if let itemNode = itemNode as? LocationActionListItemNode {
+                height += itemNode.frame.height
+            }
+        }
+        return height
+    }
+
     func requestLayout(transition: ContainedViewLayoutTransition) {
         if let (layout, navigationHeight) = self.validLayout {
             self.containerLayoutUpdated(layout, navigationHeight: navigationHeight, transition: transition)
@@ -1241,6 +1264,24 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
         }
     
         let topInset: CGFloat = glass ? 300.0 : 240.0
+        var pinnedActionsTop = topInset
+        if !locationPickerVenuesEnabled {
+            if self.searchContainerNode == nil && !isPickingLocation {
+                self.pinnedActionsBottomInset = layout.intrinsicInsets.bottom
+            }
+            let measuredActionsHeight = self.measuredActionsHeight()
+            if measuredActionsHeight > 0.0 {
+                self.pinnedActionsHeight = measuredActionsHeight
+            }
+            let estimatedActionsHeight: CGFloat
+            if case .share(_, _, true) = self.mode {
+                estimatedActionsHeight = 114.0
+            } else {
+                estimatedActionsHeight = 57.0
+            }
+            let bottomInset = self.pinnedActionsBottomInset ?? layout.intrinsicInsets.bottom
+            pinnedActionsTop = max(navigationHeight, layout.size.height - layout.additionalInsets.bottom - bottomInset - (self.pinnedActionsHeight ?? estimatedActionsHeight))
+        }
         let overlap: CGFloat = glass ? 0.0 : 6.0
         let headerHeight: CGFloat
         if isPickingLocation, let actionHeight = actionHeight {
@@ -1250,6 +1291,9 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
             } else {
                 headerHeight = layout.size.height - actionHeight - layout.intrinsicInsets.bottom + overlap - 2.0
             }
+        } else if !locationPickerVenuesEnabled {
+            self.listOffset = pinnedActionsTop
+            headerHeight = pinnedActionsTop + overlap
         } else if let listOffset = self.listOffset {
             headerHeight = max(0.0, listOffset + overlap)
         } else {
@@ -1270,10 +1314,10 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
         
         let insets = UIEdgeInsets(top: topInset, left: layout.safeInsets.left, bottom: layout.intrinsicInsets.bottom, right: layout.safeInsets.right)
         self.listNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous, .LowLatency], scrollToItem: scrollToItem, updateSizeAndInsets: ListViewUpdateSizeAndInsets(size: layout.size, insets: insets, headerInsets: UIEdgeInsets(top: navigationHeight, left: 0.0, bottom: layout.intrinsicInsets.bottom, right: 0.0), scrollIndicatorInsets: UIEdgeInsets(top: topInset + 3.0, left: 0.0, bottom: layout.intrinsicInsets.bottom, right: 0.0), duration: duration, curve: curve), stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
-        self.listNode.scrollEnabled = !isPickingLocation
+        self.listNode.scrollEnabled = !isPickingLocation && locationPickerVenuesEnabled
         
         var listFrame: CGRect = CGRect(origin: CGPoint(), size: layout.size)
-        if isPickingLocation {
+        if isPickingLocation || !locationPickerVenuesEnabled {
             listFrame.origin.y = headerHeight - topInset - overlap
         }
         transition.updateFrame(node: self.listNode, frame: listFrame)
@@ -1291,19 +1335,13 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
             }
         }
         
-        let optionsOffset: CGFloat = self.state.displayingMapModeOptions ? navigationHeight : navigationHeight - optionsHeight
-        let optionsFrame = CGRect(x: 0.0, y: optionsOffset, width: layout.size.width, height: optionsHeight)
-        transition.updateFrame(node: self.optionsNode, frame: optionsFrame)
-        self.optionsNode.updateLayout(size: optionsFrame.size, leftInset: insets.left, rightInset: insets.right, transition: transition)
-        self.optionsNode.isUserInteractionEnabled = self.state.displayingMapModeOptions
-        
         if let searchContainerNode = self.searchContainerNode {
             searchContainerNode.frame = CGRect(origin: CGPoint(), size: layout.size)
-            searchContainerNode.containerLayoutUpdated(ContainerViewLayout(size: layout.size, metrics: LayoutMetrics(), deviceMetrics: layout.deviceMetrics, intrinsicInsets: layout.intrinsicInsets, safeInsets: layout.safeInsets, additionalInsets: layout.additionalInsets, statusBarHeight: nil, inputHeight: layout.inputHeight, inputHeightIsInteractivellyChanging: layout.inputHeightIsInteractivellyChanging, inVoiceOver: layout.inVoiceOver), navigationBarHeight: navigationHeight, transition: transition)
+            searchContainerNode.containerLayoutUpdated(ContainerViewLayout(size: layout.size, metrics: LayoutMetrics(), deviceMetrics: layout.deviceMetrics, intrinsicInsets: layout.intrinsicInsets, safeInsets: layout.safeInsets, reservedCorners: layout.reservedCorners, division: layout.division, additionalInsets: layout.additionalInsets, statusBarHeight: nil, inputHeight: layout.inputHeight, inputHeightIsInteractivellyChanging: layout.inputHeightIsInteractivellyChanging, inVoiceOver: layout.inVoiceOver, presentedInFormSheet: layout.presentedInFormSheet), navigationBarHeight: navigationHeight, transition: transition)
         }
         
         if self.locationAccessDenied {
-            self.controller?.navigationBar?.updateBackgroundAlpha(0.0, transition: .immediate)
+            self.controller?.navigationBar?.setBackdropAlpha(0.0, transition: .immediate)
             Queue.mainQueue().after(0.25) {
                 self.controller?.updateTabBarAlpha(0.0, .immediate)
             }
@@ -1350,7 +1388,7 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                 placeholderBackgroundNode.removeFromSupernode()
             }
             
-            self.controller?.navigationBar?.updateBackgroundAlpha(1.0, transition: .immediate)
+            self.controller?.navigationBar?.setBackdropAlpha(1.0, transition: .immediate)
             self.controller?.updateTabBarAlpha(1.0, .immediate)
         }
         
@@ -1376,6 +1414,8 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                         subtitle = self.presentationData.strings.Location_PollSubtitle_Explanation
                     case .option:
                         subtitle = self.presentationData.strings.Location_PollSubtitle_PollOption
+                    case .richText:
+                        subtitle = self.presentationData.strings.RichText_AddMediaTitle
                     }
                 default:
                     break
@@ -1464,12 +1504,22 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                 environment: {},
                 containerSize: barButtonSize
             )
-            let cancelButtonFrame = CGRect(origin: CGPoint(x: layout.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
+            // iPhone Duo, with a side strip: where the bar shows its own close there (the controller's "___close" item,
+            // which this button otherwise covers), this one would be a second close in the row, so it stays only as the
+            // back arrow used while picking a point; where the bar has none (sharing), this button goes in the strip.
+            let barShowsCloseInSideColumn = self.controller?.navigationBar?.isBackInSideColumn ?? false
+            let cancelButtonFrame: CGRect
+            if !barShowsCloseInSideColumn, let sideColumnFrame = layout.sideColumnNavigationButtonFrame {
+                cancelButtonFrame = CGRect(origin: CGPoint(x: floorToScreenPixels(sideColumnFrame.midX - cancelButtonSize.width * 0.5), y: floorToScreenPixels(sideColumnFrame.midY - cancelButtonSize.height * 0.5)), size: cancelButtonSize)
+            } else {
+                cancelButtonFrame = CGRect(origin: CGPoint(x: layout.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
+            }
             if let cancelButtonView = self.cancelButton.view {
                 if cancelButtonView.superview == nil {
                     self.view.addSubview(cancelButtonView)
                 }
                 transition.updateFrame(view: cancelButtonView, frame: cancelButtonFrame)
+                cancelButtonView.isHidden = barShowsCloseInSideColumn && !isPickingLocation
             }
             
             let searchButtonSize = self.searchButton.update(
@@ -1492,7 +1542,7 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                 environment: {},
                 containerSize: barButtonSize
             )
-            let searchButtonFrame = CGRect(origin: CGPoint(x: layout.size.width - layout.safeInsets.left - 16.0 - searchButtonSize.width, y: 16.0), size: searchButtonSize)
+            let searchButtonFrame = CGRect(origin: CGPoint(x: layout.size.width - layout.safeInsets.right - 16.0 - searchButtonSize.width, y: 16.0), size: searchButtonSize)
             if let searchButtonView = self.searchButton.view {
                 if searchButtonView.superview == nil {
                     self.view.addSubview(searchButtonView)
@@ -1571,7 +1621,8 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
             if self.bottomEdgeEffectView.superview == nil {
                 self.view.addSubview(self.bottomEdgeEffectView)
             }
-            
+            transition.updateAlpha(layer: self.bottomEdgeEffectView.layer, alpha: self.source == .story && !isPickingLocation ? 0.0 : 1.0)
+
             if isPickingLocation {
                 let sendButton: ComponentView<Empty>
                 if let current = self.sendButton {
@@ -1637,7 +1688,8 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                         
                         sendButtonView.alpha = 0.0
                         sendButtonView.transform = .identity
-                        
+                        sendButtonView.frame = sendButtonFrame
+
                         transition.animateTransformScale(view: sendButtonView, from: 0.01)
                         transition.updateAlpha(layer: sendButtonView.layer, alpha: 1.0)
                     }
@@ -1653,11 +1705,6 @@ final class LocationPickerControllerNode: ViewControllerTracingNode, CLLocationM
                 }
             }
         }
-    }
-    
-    func updateSendActionHighlight(_ highlighted: Bool) {
-        self.headerNode.updateHighlight(highlighted)
-        self.shadeNode.backgroundColor = highlighted ? self.presentationData.theme.list.itemHighlightedBackgroundColor : self.presentationData.theme.list.plainBackgroundColor
     }
     
     func goToUserLocation() {

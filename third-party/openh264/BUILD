@@ -1,4 +1,6 @@
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
 arm64_specific_sources = [
     "third_party/openh264/src/codec/encoder/core/arm64/intra_pred_aarch64_neon.S",
     "third_party/openh264/src/codec/encoder/core/arm64/intra_pred_sad_3_opt_aarch64_neon.S",
@@ -57,18 +59,21 @@ arch_specific_sources = select({
     "@build_bazel_rules_apple//apple:ios_arm64": arm64_specific_sources,
     "//build-system:ios_sim_arm64": arm64_specific_sources,
     "@build_bazel_rules_apple//apple:ios_x86_64": [],
+    "//conditions:default": arm64_specific_sources,
 })
 
 arch_specific_copts = select({
     "@build_bazel_rules_apple//apple:ios_arm64": arm64_specific_copts,
     "//build-system:ios_sim_arm64": arm64_specific_copts,
     "@build_bazel_rules_apple//apple:ios_x86_64": [],
+    "//conditions:default": arm64_specific_copts,
 })
 
 arch_specific_textual_hdrs = select({
     "@build_bazel_rules_apple//apple:ios_arm64": arm64_specific_textual_hdrs,
     "//build-system:ios_sim_arm64": arm64_specific_textual_hdrs,
     "@build_bazel_rules_apple//apple:ios_x86_64": [],
+    "//conditions:default": arm64_specific_textual_hdrs,
 })
 
 all_sources = arch_specific_sources + [
@@ -322,6 +327,8 @@ cc_library(
         "third_party/openh264/src/codec/decoder/core/inc/slice.h",
         "third_party/openh264/src/codec/decoder/core/inc/vlc_decoder.h",
         "third_party/openh264/src/codec/decoder/core/inc/wels_common_basis.h",
+        "third_party/openh264/src/codec/decoder/core/inc/wels_const.h",
+        "third_party/openh264/src/codec/decoder/core/inc/wels_decoder_thread.h",
         "third_party/openh264/src/codec/decoder/plus/inc/welsDecoderExt.h",
     ],
     includes = ["."],

@@ -36,8 +36,10 @@ public final class SearchBarPlaceholderContentView: UIView {
         var isActive: Bool
         var additionalPlaceholderInset: CGFloat
         var preferClearGlass: Bool
+        var displayGlassBackgroundWhenInactive: Bool
+        var alignPlaceholderToLeftWhenInactive: Bool
         
-        init(placeholderString: NSAttributedString?, compactPlaceholderString: NSAttributedString?, constrainedSize: CGSize, expansionProgress: CGFloat, iconColor: UIColor, foregroundColor: UIColor, backgroundColor: UIColor, controlColor: UIColor, isActive: Bool, additionalPlaceholderInset: CGFloat, preferClearGlass: Bool) {
+        init(placeholderString: NSAttributedString?, compactPlaceholderString: NSAttributedString?, constrainedSize: CGSize, expansionProgress: CGFloat, iconColor: UIColor, foregroundColor: UIColor, backgroundColor: UIColor, controlColor: UIColor, isActive: Bool, additionalPlaceholderInset: CGFloat, preferClearGlass: Bool, displayGlassBackgroundWhenInactive: Bool, alignPlaceholderToLeftWhenInactive: Bool) {
             self.placeholderString = placeholderString
             self.compactPlaceholderString = compactPlaceholderString
             self.constrainedSize = constrainedSize
@@ -49,6 +51,8 @@ public final class SearchBarPlaceholderContentView: UIView {
             self.isActive = isActive
             self.additionalPlaceholderInset = additionalPlaceholderInset
             self.preferClearGlass = preferClearGlass
+            self.displayGlassBackgroundWhenInactive = displayGlassBackgroundWhenInactive
+            self.alignPlaceholderToLeftWhenInactive = alignPlaceholderToLeftWhenInactive
         }
     }
     
@@ -67,12 +71,20 @@ public final class SearchBarPlaceholderContentView: UIView {
     private var close: (background: GlassBackgroundView, icon: UIImageView)?
     
     private(set) var placeholderString: NSAttributedString?
+    var maximumPlaceholderWidth: CGFloat?
     
     private var params: Params?
+    private var appliedParams: Params?
     
     public var onCancel: (() -> Void)?
+    /// VoiceOver label of the close button shown while the search is active.
+    public var closeAccessibilityLabel: String? {
+        didSet {
+            self.close?.background.accessibilityLabel = self.closeAccessibilityLabel
+        }
+    }
     
-    init(fieldStyle: SearchBarStyle) {
+    init(fieldStyle: SearchBarStyle, hasOwnGlassContainer: Bool) {
         self.fieldStyle = fieldStyle
         
         self.fillBackgroundColor = UIColor.white
@@ -86,7 +98,7 @@ public final class SearchBarPlaceholderContentView: UIView {
             self.glassBackgroundContainerView = nil
             self.glassBackgroundView = nil
         case .inlineNavigation, .glass:
-            self.glassBackgroundContainerView = GlassBackgroundContainerView()
+            self.glassBackgroundContainerView = hasOwnGlassContainer ? GlassBackgroundContainerView() : nil
             self.glassBackgroundView = GlassBackgroundView()
         }
         
@@ -114,9 +126,13 @@ public final class SearchBarPlaceholderContentView: UIView {
         self.plainBackgroundView.addSubview(self.plainIconNode.view)
         self.plainBackgroundView.addSubview(self.plainLabelNode.view)
         
-        if let glassBackgroundContainerView = self.glassBackgroundContainerView, let glassBackgroundView = self.glassBackgroundView {
-            self.addSubview(glassBackgroundContainerView)
-            glassBackgroundContainerView.contentView.addSubview(glassBackgroundView)
+        if let glassBackgroundView = self.glassBackgroundView {
+            if let glassBackgroundContainerView = self.glassBackgroundContainerView {
+                self.addSubview(glassBackgroundContainerView)
+                glassBackgroundContainerView.contentView.addSubview(glassBackgroundView)
+            } else {
+                self.addSubview(glassBackgroundView)
+            }
             
             glassBackgroundView.contentView.addSubview(self.iconNode.view)
             glassBackgroundView.contentView.addSubview(self.labelNode.view)
@@ -143,6 +159,8 @@ public final class SearchBarPlaceholderContentView: UIView {
         backgroundColor: UIColor,
         controlColor: UIColor,
         preferClearGlass: Bool,
+        displayGlassBackgroundWhenInactive: Bool,
+        alignPlaceholderToLeftWhenInactive: Bool,
         transition: ContainedViewLayoutTransition
     ) -> CGFloat {
         let params = Params(
@@ -156,7 +174,9 @@ public final class SearchBarPlaceholderContentView: UIView {
             controlColor: controlColor,
             isActive: false,
             additionalPlaceholderInset: 0.0,
-            preferClearGlass: preferClearGlass
+            preferClearGlass: preferClearGlass,
+            displayGlassBackgroundWhenInactive: displayGlassBackgroundWhenInactive,
+            alignPlaceholderToLeftWhenInactive: alignPlaceholderToLeftWhenInactive
         )
         self.params = params
         return self.updateLayout(params: params, transition: transition)
@@ -173,7 +193,37 @@ public final class SearchBarPlaceholderContentView: UIView {
         let _ = self.updateLayout(params: params, transition: transition)
     }
     
+    // While a search bar holds these contents it lays them out by size only (`update(size:…)`), so a theme change
+    // reaches them here, from the placeholder that owns them.
+    func updateAppearance(placeholderString: NSAttributedString?, compactPlaceholderString: NSAttributedString?, iconColor: UIColor, foregroundColor: UIColor, backgroundColor: UIColor, controlColor: UIColor, preferClearGlass: Bool) {
+        guard var params = self.params, var appliedParams = self.appliedParams else {
+            return
+        }
+        if params.placeholderString == placeholderString && params.compactPlaceholderString == compactPlaceholderString && params.iconColor.isEqual(iconColor) && params.foregroundColor.isEqual(foregroundColor) && params.backgroundColor.isEqual(backgroundColor) && params.controlColor.isEqual(controlColor) && params.preferClearGlass == preferClearGlass {
+            return
+        }
+        params.placeholderString = placeholderString
+        params.compactPlaceholderString = compactPlaceholderString
+        params.iconColor = iconColor
+        params.foregroundColor = foregroundColor
+        params.backgroundColor = backgroundColor
+        params.controlColor = controlColor
+        params.preferClearGlass = preferClearGlass
+        self.params = params
+        
+        appliedParams.placeholderString = placeholderString
+        appliedParams.compactPlaceholderString = compactPlaceholderString
+        appliedParams.iconColor = iconColor
+        appliedParams.foregroundColor = foregroundColor
+        appliedParams.backgroundColor = backgroundColor
+        appliedParams.controlColor = controlColor
+        appliedParams.preferClearGlass = preferClearGlass
+        let _ = self.updateLayout(params: appliedParams, transition: .immediate)
+    }
+    
     private func updateLayout(params: Params, transition: ContainedViewLayoutTransition) -> CGFloat {
+        self.appliedParams = params
+        
         let labelLayout = TextNode.asyncLayout(self.labelNode)
         let plainLabelLayout = TextNode.asyncLayout(self.plainLabelNode)
         let currentForegroundColor = self.foregroundColor
@@ -186,8 +236,12 @@ public final class SearchBarPlaceholderContentView: UIView {
             placeholderString = params.placeholderString
         }
         
-        let (labelLayoutResult, labelApply) = labelLayout(TextNodeLayoutArguments(attributedString: placeholderString, backgroundColor: .clear, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: params.constrainedSize, alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
-        let (_, plainLabelApply) = plainLabelLayout(TextNodeLayoutArguments(attributedString: placeholderString, backgroundColor: .clear, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: params.constrainedSize, alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
+        var labelConstrainedSize = params.constrainedSize
+        if !params.isActive, let maximumPlaceholderWidth = self.maximumPlaceholderWidth {
+            labelConstrainedSize.width = max(0.0, min(labelConstrainedSize.width, maximumPlaceholderWidth))
+        }
+        let (labelLayoutResult, labelApply) = labelLayout(TextNodeLayoutArguments(attributedString: placeholderString, backgroundColor: .clear, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: labelConstrainedSize, alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
+        let (_, plainLabelApply) = plainLabelLayout(TextNodeLayoutArguments(attributedString: placeholderString, backgroundColor: .clear, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: labelConstrainedSize, alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
         
         var updatedColor: UIColor?
         var updatedIconImage: UIImage?
@@ -232,6 +286,8 @@ public final class SearchBarPlaceholderContentView: UIView {
             totalWidth += iconSize.width + spacing
             if params.isActive {
                 iconX = 8.0
+            } else if params.alignPlaceholderToLeftWhenInactive {
+                iconX = 12.0
             } else {
                 iconX = floor((params.constrainedSize.width - totalWidth) / 2.0)
             }
@@ -281,7 +337,7 @@ public final class SearchBarPlaceholderContentView: UIView {
         }
         
         var plainBackgroundAlpha = outerAlpha
-        if params.isActive {
+        if params.isActive || params.displayGlassBackgroundWhenInactive {
             plainBackgroundAlpha = 0.0
         }
         if self.plainBackgroundView.alpha != plainBackgroundAlpha {
@@ -304,25 +360,30 @@ public final class SearchBarPlaceholderContentView: UIView {
             transition.updateFrame(view: self.plainBackgroundView, frame: CGRect(origin: CGPoint(), size: CGSize(width: params.constrainedSize.width, height: height)))
         }
         
-        if let glassBackgroundContainerView = self.glassBackgroundContainerView, let glassBackgroundView = self.glassBackgroundView {
-            
-            transition.updatePosition(layer: glassBackgroundContainerView.layer, position: backgroundFrame.center)
-            transition.updateBounds(layer: glassBackgroundContainerView.layer, bounds: CGRect(origin: CGPoint(), size: backgroundFrame.size))
-            
-            transition.updatePosition(layer: glassBackgroundView.layer, position: CGRect(origin: CGPoint(), size: backgroundFrame.size).center)
+        if let glassBackgroundView = self.glassBackgroundView {
+            let backgroundAlphaView: UIView
+            if let glassBackgroundContainerView = self.glassBackgroundContainerView {
+                transition.updatePosition(layer: glassBackgroundContainerView.layer, position: backgroundFrame.center)
+                transition.updateBounds(layer: glassBackgroundContainerView.layer, bounds: CGRect(origin: CGPoint(), size: backgroundFrame.size))
+                transition.updatePosition(layer: glassBackgroundView.layer, position: CGRect(origin: CGPoint(), size: backgroundFrame.size).center)
+                backgroundAlphaView = glassBackgroundContainerView
+            } else {
+                transition.updatePosition(layer: glassBackgroundView.layer, position: backgroundFrame.center)
+                backgroundAlphaView = glassBackgroundView
+            }
             transition.updateBounds(layer: glassBackgroundView.layer, bounds: CGRect(origin: CGPoint(), size: backgroundFrame.size))
             
             var backgroundAlpha: CGFloat = 1.0
             if backgroundFrame.height < 16.0 {
                 backgroundAlpha = max(0.0, min(1.0, backgroundFrame.height / 16.0))
             }
-            if !params.isActive {
+            if !params.isActive && !params.displayGlassBackgroundWhenInactive {
                 backgroundAlpha = 0.0
             }
-            ComponentTransition(transition).setAlpha(view: glassBackgroundContainerView, alpha: backgroundAlpha)
+            ComponentTransition(transition).setAlpha(view: backgroundAlphaView, alpha: backgroundAlpha)
             let isDark = params.backgroundColor.hsb.b < 0.5
-            if params.isActive {
-                glassBackgroundContainerView.update(size: backgroundFrame.size, isDark: isDark, transition: ComponentTransition(transition))
+            if params.isActive || params.displayGlassBackgroundWhenInactive {
+                self.glassBackgroundContainerView?.update(size: backgroundFrame.size, isDark: isDark, transition: ComponentTransition(transition))
                 glassBackgroundView.update(size: backgroundFrame.size, cornerRadius: backgroundFrame.height * 0.5, isDark: isDark, tintColor: .init(kind: params.preferClearGlass ? .clear : .panel), isInteractive: true, transition: ComponentTransition(transition))
             }
             
@@ -356,6 +417,9 @@ public final class SearchBarPlaceholderContentView: UIView {
                     })?.withRenderingMode(.alwaysTemplate)
                     
                     close.background.contentView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.onCloseTapGesture(_:))))
+                    close.background.isAccessibilityElement = true
+                    close.background.accessibilityLabel = self.closeAccessibilityLabel
+                    close.background.accessibilityTraits = .button
                     
                     close.background.contentView.addSubview(close.icon)
                     self.insertSubview(close.background, at: 0)
@@ -417,6 +481,41 @@ public final class SearchBarPlaceholderContentView: UIView {
         self.iconNode.isHidden = !isVisible
         self.plainIconNode.isHidden = !isVisible
     }
+
+    /// Grows the close button's icon in from nothing (`isVisible`, as the bar appears) or shrinks it away from where it
+    /// stands now, an appearance included (as the bar goes): `SearchBarCloseIconSwap`. Only the icon's presentation is
+    /// animated: its frame stays the layout's.
+    func animateCloseIcon(isVisible: Bool) {
+        guard let icon = self.close?.icon else {
+            return
+        }
+        let layer = icon.layer
+        if isVisible {
+            layer.removeAnimation(forKey: "transform.scale")
+            layer.removeAnimation(forKey: "opacity")
+            layer.animateScale(from: SearchBarCloseIconSwap.hiddenScale, to: 1.0, duration: SearchBarCloseIconSwap.inDuration, delay: SearchBarCloseIconSwap.inDelay)
+            layer.animateAlpha(from: 0.0, to: 1.0, duration: SearchBarCloseIconSwap.inDuration, delay: SearchBarCloseIconSwap.inDelay)
+        } else {
+            let currentLayer = layer.presentation() ?? layer
+            let fromScale = (currentLayer.value(forKeyPath: "transform.scale") as? NSNumber).flatMap { CGFloat($0.doubleValue) } ?? 1.0
+            let fromAlpha = CGFloat(currentLayer.opacity)
+            layer.removeAnimation(forKey: "transform.scale")
+            layer.removeAnimation(forKey: "opacity")
+            layer.animateScale(from: fromScale, to: SearchBarCloseIconSwap.hiddenScale, duration: SearchBarCloseIconSwap.outDuration, removeOnCompletion: false)
+            layer.animateAlpha(from: fromAlpha, to: 0.0, duration: SearchBarCloseIconSwap.outDuration, removeOnCompletion: false)
+        }
+    }
+}
+
+/// A glass search bar's close (X) taking the place of a screen's own glass button (its search, at the same spot) as
+/// the bar fades in over it, and giving it back: the outgoing icon shrinks away before the incoming one grows, so the
+/// two are never drawn over each other (the app's glass icon swap, scale and alpha, made sequential).
+public enum SearchBarCloseIconSwap {
+    public static let hiddenScale: CGFloat = 0.01
+    public static let outDuration: Double = 0.12
+    /// The incoming icon waits for the outgoing one to go.
+    public static let inDelay: Double = 0.12
+    public static let inDuration: Double = 0.2
 }
 
 public class SearchBarPlaceholderNode: ASDisplayNode {
@@ -430,8 +529,10 @@ public class SearchBarPlaceholderNode: ASDisplayNode {
         var backgroundColor: UIColor
         var controlColor: UIColor
         var preferClearGlass: Bool
+        var displayGlassBackgroundWhenInactive: Bool
+        var alignPlaceholderToLeftWhenInactive: Bool
         
-        init(placeholderString: NSAttributedString?, compactPlaceholderString: NSAttributedString?, constrainedSize: CGSize, expansionProgress: CGFloat, iconColor: UIColor, foregroundColor: UIColor, backgroundColor: UIColor, controlColor: UIColor, preferClearGlass: Bool) {
+        init(placeholderString: NSAttributedString?, compactPlaceholderString: NSAttributedString?, constrainedSize: CGSize, expansionProgress: CGFloat, iconColor: UIColor, foregroundColor: UIColor, backgroundColor: UIColor, controlColor: UIColor, preferClearGlass: Bool, displayGlassBackgroundWhenInactive: Bool, alignPlaceholderToLeftWhenInactive: Bool) {
             self.placeholderString = placeholderString
             self.compactPlaceholderString = compactPlaceholderString
             self.constrainedSize = constrainedSize
@@ -441,6 +542,8 @@ public class SearchBarPlaceholderNode: ASDisplayNode {
             self.backgroundColor = backgroundColor
             self.controlColor = controlColor
             self.preferClearGlass = preferClearGlass
+            self.displayGlassBackgroundWhenInactive = displayGlassBackgroundWhenInactive
+            self.alignPlaceholderToLeftWhenInactive = alignPlaceholderToLeftWhenInactive
         }
     }
     
@@ -474,6 +577,21 @@ public class SearchBarPlaceholderNode: ASDisplayNode {
     public var placeholderString: NSAttributedString? {
         return self.contentView.placeholderString
     }
+
+    public var maximumPlaceholderWidth: CGFloat? {
+        get {
+            return self.contentView.maximumPlaceholderWidth
+        }
+        set {
+            guard self.contentView.maximumPlaceholderWidth != newValue else {
+                return
+            }
+            self.contentView.maximumPlaceholderWidth = newValue
+            if !self.isTakenOut, let params = self.params {
+                let _ = self.update(params: params, transition: .immediate)
+            }
+        }
+    }
     
     private(set) var accessoryComponentContainer: UIView?
     private(set) var accessoryComponentView: ComponentHostView<Empty>?
@@ -482,11 +600,15 @@ public class SearchBarPlaceholderNode: ASDisplayNode {
     private var currentLayoutHeight: CGFloat?
     private var isTakenOut: Bool = false
     
-    public init(fieldStyle: SearchBarStyle = .legacy) {
+    public init(fieldStyle: SearchBarStyle = .legacy, hasOwnGlassContainer: Bool = true) {
         self.containerView = UIView()
-        self.contentView = SearchBarPlaceholderContentView(fieldStyle: fieldStyle)
+        self.contentView = SearchBarPlaceholderContentView(fieldStyle: fieldStyle, hasOwnGlassContainer: hasOwnGlassContainer)
         
         super.init()
+        
+        // A button that opens the search (its own field appears then), named by its placeholder ("Search").
+        self.isAccessibilityElement = true
+        self.accessibilityTraits = .button
         
         self.view.addSubview(self.containerView)
         self.containerView.addSubview(self.contentView)
@@ -570,22 +692,29 @@ public class SearchBarPlaceholderNode: ASDisplayNode {
     
     public func takeContents() -> SearchBarPlaceholderContentView {
         self.isTakenOut = true
+        // The search bar that took the contents is the field now; this placeholder stays behind it, empty.
+        self.accessibilityElementsHidden = true
         return self.contentView
     }
     
     public func putBackContents() {
         self.isTakenOut = false
+        self.accessibilityElementsHidden = false
         self.containerView.addSubview(self.contentView)
         if let params = self.params {
             let _ = self.update(params: params, transition: .immediate)
         }
     }
     
-    public func updateLayout(placeholderString: NSAttributedString?, compactPlaceholderString: NSAttributedString?, constrainedSize: CGSize, expansionProgress: CGFloat, iconColor: UIColor, foregroundColor: UIColor, backgroundColor: UIColor, controlColor: UIColor, preferClearGlass: Bool = false, transition: ContainedViewLayoutTransition) -> CGFloat {
-        let params = Params(placeholderString: placeholderString, compactPlaceholderString: compactPlaceholderString, constrainedSize: constrainedSize, expansionProgress: expansionProgress, iconColor: iconColor, foregroundColor: foregroundColor, backgroundColor: backgroundColor, controlColor: controlColor, preferClearGlass: preferClearGlass)
+    public func updateLayout(placeholderString: NSAttributedString?, compactPlaceholderString: NSAttributedString?, constrainedSize: CGSize, expansionProgress: CGFloat, iconColor: UIColor, foregroundColor: UIColor, backgroundColor: UIColor, controlColor: UIColor, preferClearGlass: Bool = false, displayGlassBackgroundWhenInactive: Bool = false, alignPlaceholderToLeftWhenInactive: Bool = false, transition: ContainedViewLayoutTransition) -> CGFloat {
+        let params = Params(placeholderString: placeholderString, compactPlaceholderString: compactPlaceholderString, constrainedSize: constrainedSize, expansionProgress: expansionProgress, iconColor: iconColor, foregroundColor: foregroundColor, backgroundColor: backgroundColor, controlColor: controlColor, preferClearGlass: preferClearGlass, displayGlassBackgroundWhenInactive: displayGlassBackgroundWhenInactive, alignPlaceholderToLeftWhenInactive: alignPlaceholderToLeftWhenInactive)
         self.params = params
+        if (self.accessibilityLabel ?? "").isEmpty, let placeholderString, !placeholderString.string.isEmpty {
+            self.accessibilityLabel = placeholderString.string
+        }
         
         if self.isTakenOut {
+            self.contentView.updateAppearance(placeholderString: placeholderString, compactPlaceholderString: compactPlaceholderString, iconColor: iconColor, foregroundColor: foregroundColor, backgroundColor: backgroundColor, controlColor: controlColor, preferClearGlass: preferClearGlass)
             return self.currentLayoutHeight ?? 44.0
         } else {
             let height = self.update(params: params, transition: transition)
@@ -595,7 +724,7 @@ public class SearchBarPlaceholderNode: ASDisplayNode {
     }
     
     private func update(params: Params, transition: ContainedViewLayoutTransition) -> CGFloat {
-        let height = self.contentView.updateLayout(placeholderString: params.placeholderString, compactPlaceholderString: params.compactPlaceholderString, constrainedSize: params.constrainedSize, expansionProgress: params.expansionProgress, iconColor: params.iconColor, foregroundColor: params.foregroundColor, backgroundColor: params.backgroundColor, controlColor: params.controlColor, preferClearGlass: params.preferClearGlass, transition: transition)
+        let height = self.contentView.updateLayout(placeholderString: params.placeholderString, compactPlaceholderString: params.compactPlaceholderString, constrainedSize: params.constrainedSize, expansionProgress: params.expansionProgress, iconColor: params.iconColor, foregroundColor: params.foregroundColor, backgroundColor: params.backgroundColor, controlColor: params.controlColor, preferClearGlass: params.preferClearGlass, displayGlassBackgroundWhenInactive: params.displayGlassBackgroundWhenInactive, alignPlaceholderToLeftWhenInactive: params.alignPlaceholderToLeftWhenInactive, transition: transition)
         let size = CGSize(width: params.constrainedSize.width, height: height)
         transition.updateFrame(view: self.containerView, frame: CGRect(origin: CGPoint(), size: size))
         transition.updateFrame(view: self.contentView, frame: CGRect(origin: CGPoint(), size: size))

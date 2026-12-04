@@ -1,6 +1,6 @@
 import Foundation
 import Postbox
-import TelegramApi
+internal import TelegramApi
 import SwiftSignalKit
 
 func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, threadId: Int64?) -> Disposable {
@@ -12,6 +12,9 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
         
         for message in messages {
             if case let .Id(id) = message.id {
+                if Namespaces.Message.allEphemeral.contains(id.namespace) {
+                    continue
+                }
                 if threadId == nil || message.threadId == threadId {
                 } else {
                     continue
@@ -22,7 +25,7 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
                 var hasUnseenReactions = false
                 var hasUnseenPollVotes = false
                 
-                if message.tags.contains(.unseenPersonalMessage) || message.tags.contains(.unseenReaction) || message.tags.contains(.unseenPollVote) {
+                do {
                     for attribute in message.attributes {
                         if let attribute = attribute as? ConsumablePersonalMentionMessageAttribute, !attribute.consumed, !attribute.pending {
                             hasUnconsumedMention = true
@@ -69,7 +72,7 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
                         }
                     }
                 }
-                var tags = currentMessage.tags
+                let tags = currentMessage.tags
                 var media = currentMessage.media
                 if readReactionOrPollVotesIds.contains(id) {
                     reactionsLoop: for j in 0 ..< attributes.count {
@@ -84,8 +87,6 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
                             break pollVoteLoop
                         }
                     }
-                    tags.remove(.unseenReaction)
-                    tags.remove(.unseenPollVote)
                 }
                 return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: media))
             })
@@ -100,11 +101,13 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
         
         for (_, index) in readMessageIndexByNamespace {
             if let threadId {
+                var newCountIsZero = false
                 if var data = transaction.getMessageHistoryThreadInfo(peerId: peerId, threadId: threadId)?.data.get(MessageHistoryThreadData.self) {
                     if index.id.id >= data.maxIncomingReadId {
                         if let count = transaction.getThreadMessageCount(peerId: peerId, threadId: threadId, namespace: Namespaces.Message.Cloud, fromIdExclusive: data.maxIncomingReadId, toIndex: index) {
                             data.incomingUnreadCount = max(0, data.incomingUnreadCount - Int32(count))
                             data.maxIncomingReadId = index.id.id
+                            newCountIsZero = data.incomingUnreadCount == 0
                         }
                         
                         if let topMessageIndex = transaction.getMessageHistoryThreadTopMessage(peerId: peerId, threadId: threadId, namespaces: Set([Namespaces.Message.Cloud])) {
@@ -122,6 +125,23 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
                         if let entry = StoredMessageHistoryThreadInfo(data) {
                             transaction.setMessageHistoryThreadInfo(peerId: peerId, threadId: threadId, info: entry)
                         }
+                    }
+                }
+                
+                if newCountIsZero, let peer = transaction.getPeer(peerId), peer.isForumOrMonoForum {
+                    var allTopicsAreRead = true
+                    for item in transaction.getMessageHistoryThreadIndex(peerId: peer.id, limit: 100) {
+                        guard let data = transaction.getMessageHistoryThreadInfo(peerId: index.id.peerId, threadId: item.threadId)?.data.get(MessageHistoryThreadData.self) else {
+                            continue
+                        }
+                        if data.incomingUnreadCount != 0 {
+                            allTopicsAreRead = false
+                            break
+                        }
+                    }
+                    
+                    if allTopicsAreRead {
+                        _internal_applyMaxReadIndexInteractively(transaction: transaction, stateManager: stateManager, index: index)
                     }
                 }
             } else {
@@ -174,11 +194,14 @@ private final class StoreOrUpdateMessageActionImpl: StoreOrUpdateMessageAction {
             guard let index = message.index else {
                 continue
             }
+            if Namespaces.Message.allEphemeral.contains(index.id.namespace) {
+                continue
+            }
             if !visibleRange.contains(index: index) {
                 continue
             }
             
-            if message.tags.contains(.unseenReaction) {
+            do {
                 inner: for attribute in message.attributes {
                     if let attribute = attribute as? ReactionsMessageAttribute, attribute.hasUnseen {
                         readReactionIds[index.id] = attribute.recentPeers
@@ -186,7 +209,7 @@ private final class StoreOrUpdateMessageActionImpl: StoreOrUpdateMessageAction {
                     }
                 }
             }
-            if message.tags.contains(.unseenPollVote) {
+            if message.media.contains(where: { ($0 as? TelegramMediaPoll)?.results.hasUnseenVotes == true }) {
                 readPollVoteIds.insert(index.id)
             }
         }
@@ -207,9 +230,7 @@ private final class StoreOrUpdateMessageActionImpl: StoreOrUpdateMessageAction {
                         break pollVotesLoop
                     }
                 }
-                var tags = currentMessage.tags
-                tags.remove(.unseenReaction)
-                tags.remove(.unseenPollVote)
+                let tags = currentMessage.tags
                 return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: media))
             })
             transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())

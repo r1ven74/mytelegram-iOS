@@ -15,7 +15,7 @@ public final class GlassControlGroupComponent: Component {
             case icon(String)
             case text(String)
             case animation(String)
-            case customIcon(id: AnyHashable, component: AnyComponent<Empty>)
+            case customIcon(id: AnyHashable, component: AnyComponent<Empty>, insets: UIEdgeInsets)
             
             enum Id: Hashable {
                 case icon(String)
@@ -32,7 +32,7 @@ public final class GlassControlGroupComponent: Component {
                     return .text(text)
                 case let .animation(animation):
                     return .animation(animation)
-                case let .customIcon(id, _):
+                case let .customIcon(id, _, _):
                     return .customIcon(id)
                 }
             }
@@ -40,19 +40,31 @@ public final class GlassControlGroupComponent: Component {
         
         public let id: AnyHashable
         public let content: Content
+        /// Overrides the group's foreground colour for this item's content (a destructive action's red, say).
+        public let foregroundColor: UIColor?
         public let action: (() -> Void)?
+        /// VoiceOver label of an item without text of its own (an icon, an animation); a text item reads its text.
+        public let accessibilityLabel: String?
 
-        public init(id: AnyHashable, content: Content, action: (() -> Void)?) {
+        public init(id: AnyHashable, content: Content, foregroundColor: UIColor? = nil, action: (() -> Void)?, accessibilityLabel: String? = nil) {
             self.id = id
             self.content = content
+            self.foregroundColor = foregroundColor
             self.action = action
+            self.accessibilityLabel = accessibilityLabel
         }
         
         public static func ==(lhs: Item, rhs: Item) -> Bool {
             if lhs.id != rhs.id {
                 return false
             }
+            if lhs.accessibilityLabel != rhs.accessibilityLabel {
+                return false
+            }
             if lhs.content != rhs.content {
+                return false
+            }
+            if lhs.foregroundColor != rhs.foregroundColor {
                 return false
             }
             if (lhs.action == nil) != (rhs.action == nil) {
@@ -64,7 +76,7 @@ public final class GlassControlGroupComponent: Component {
 
     public enum Background: Equatable {
         case panel
-        case activeTint
+        case activeTint(inset: Bool)
         case color(UIColor)
     }
 
@@ -73,19 +85,26 @@ public final class GlassControlGroupComponent: Component {
     public let background: Background
     public let items: [Item]
     public let minWidth: CGFloat
+    public let textHorizontalInset: CGFloat
+    /// Blurs what shows through the glass (`GlassBackgroundView.nativeBlurRadius`); clear glass over a busy backdrop.
+    public let glassBlurRadius: CGFloat?
 
     public init(
         theme: PresentationTheme,
         preferClearGlass: Bool,
         background: Background,
         items: [Item],
-        minWidth: CGFloat
+        minWidth: CGFloat,
+        textHorizontalInset: CGFloat = 10.0,
+        glassBlurRadius: CGFloat? = nil
     ) {
         self.theme = theme
         self.preferClearGlass = preferClearGlass
         self.background = background
         self.items = items
         self.minWidth = minWidth
+        self.textHorizontalInset = textHorizontalInset
+        self.glassBlurRadius = glassBlurRadius
     }
 
     public static func ==(lhs: GlassControlGroupComponent, rhs: GlassControlGroupComponent) -> Bool {
@@ -102,6 +121,12 @@ public final class GlassControlGroupComponent: Component {
             return false
         }
         if lhs.minWidth != rhs.minWidth {
+            return false
+        }
+        if lhs.textHorizontalInset != rhs.textHorizontalInset {
+            return false
+        }
+        if lhs.glassBlurRadius != rhs.glassBlurRadius {
             return false
         }
         return true
@@ -124,9 +149,26 @@ public final class GlassControlGroupComponent: Component {
         
         private var component: GlassControlGroupComponent?
         private weak var state: EmptyComponentState?
+        private var isGlassHidden = false
+        private var lastGlassParams: (size: CGSize, tintColor: GlassBackgroundView.TintColor, isDark: Bool)?
+
+        public func setGlassHidden(_ isHidden: Bool, transition: ComponentTransition) {
+            self.isGlassHidden = isHidden
+            guard let params = self.lastGlassParams else {
+                return
+            }
+            self.backgroundView.update(size: params.size, cornerRadius: params.size.height * 0.5, isDark: params.isDark, tintColor: params.tintColor, isInteractive: true, isVisible: !isHidden, transition: transition)
+        }
+
+        /// The source for a context menu one of the group's items opens: the group's glass, which morphs into the menu
+        /// whole, as a navigation-bar pill of several buttons does.
+        public var menuSourceView: UIView {
+            return self.backgroundView
+        }
 
         override public init(frame: CGRect) {
             self.backgroundView = GlassBackgroundView()
+            self.backgroundView.morphsIntoContextMenu = true
             
             super.init(frame: frame)
             
@@ -158,9 +200,13 @@ public final class GlassControlGroupComponent: Component {
             case .panel:
                 foregroundColor = component.theme.chat.inputPanel.panelControlColor
                 tintColor = .init(kind: component.preferClearGlass ? .clear : .panel)
-            case .activeTint:
+            case let .activeTint(inset):
                 foregroundColor = component.theme.list.itemCheckColors.foregroundColor
-                tintColor = .init(kind: component.preferClearGlass ? .clear : .panel, innerColor: component.theme.list.itemCheckColors.fillColor)
+                if inset {
+                    tintColor = .init(kind: component.preferClearGlass ? .clear : .panel, innerColor: component.theme.list.itemCheckColors.fillColor)
+                } else {
+                    tintColor = .init(kind: .custom(style: component.preferClearGlass ? .clear : .default, color: component.theme.list.itemCheckColors.fillColor))
+                }
             case let .color(color):
                 foregroundColor = .white
                 tintColor = .init(kind: .custom(style: component.preferClearGlass ? .clear : .default, color: color))
@@ -188,19 +234,20 @@ public final class GlassControlGroupComponent: Component {
                     isInteractive = true
                 }
                 
+                let itemForegroundColor = item.foregroundColor ?? foregroundColor
                 let content: AnyComponent<Empty>
                 var itemInsets = UIEdgeInsets()
                 switch item.content {
                 case let .icon(name):
                     content = AnyComponent(BundleIconComponent(
                         name: name,
-                        tintColor: foregroundColor
+                        tintColor: itemForegroundColor
                     ))
                 case let .text(string):
                     content = AnyComponent(MultilineTextComponent(
-                        text: .plain(NSAttributedString(string: string, font: Font.medium(17.0), textColor: foregroundColor))
+                        text: .plain(NSAttributedString(string: string, font: Font.medium(17.0), textColor: itemForegroundColor))
                     ))
-                    itemInsets.left = 10.0
+                    itemInsets.left = component.textHorizontalInset
                     itemInsets.right = itemInsets.left
                 case let .animation(name):
                     let playOnce: ActionSlot<Void>
@@ -212,12 +259,14 @@ public final class GlassControlGroupComponent: Component {
                     }
                     content = AnyComponent(LottieComponent(
                         content: LottieComponent.AppBundleContent(name: name),
-                        color: foregroundColor,
+                        color: itemForegroundColor,
                         size: CGSize(width: 32.0, height: 32.0),
                         playOnce: playOnce
                     ))
-                case let .customIcon(_, customIcon):
+                case let .customIcon(_, customIcon, insets):
                     content = customIcon
+                    itemInsets.left = insets.left
+                    itemInsets.right = insets.right
                 }
                 
                 var minItemWidth: CGFloat = availableSize.height
@@ -241,7 +290,8 @@ public final class GlassControlGroupComponent: Component {
                         isEnabled: item.action != nil,
                         animateAlpha: false,
                         animateScale: false,
-                        animateContents: false
+                        animateContents: false,
+                        accessibility: glassControlItemAccessibilityLabel(item).map { ComponentAccessibility(label: $0) }
                     )),
                     environment: {},
                     containerSize: CGSize(width: availableSize.width, height: availableSize.height)
@@ -285,8 +335,11 @@ public final class GlassControlGroupComponent: Component {
             
             let size = CGSize(width: contentsWidth, height: availableSize.height)
             transition.setFrame(view: self.backgroundView, frame: CGRect(origin: CGPoint(), size: size))
-            isInteractive = true
-            self.backgroundView.update(size: size, cornerRadius: size.height * 0.5, isDark: component.theme.overallDarkAppearance, tintColor: tintColor, isInteractive: isInteractive, transition: transition)
+            
+            self.lastGlassParams = (size, tintColor, component.theme.overallDarkAppearance)
+            self.backgroundView.nativeBlurRadius = component.glassBlurRadius
+            self.backgroundView.update(size: size, cornerRadius: size.height * 0.5, isDark: component.theme.overallDarkAppearance, tintColor: tintColor, isInteractive: true, isVisible: !self.isGlassHidden, transition: transition)
+            self.backgroundView.isUserInteractionEnabled = isInteractive
             
             return size
         }
@@ -298,5 +351,24 @@ public final class GlassControlGroupComponent: Component {
     
     public func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
         return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
+    }
+}
+
+/// The label VoiceOver reads for a control group item: the label given, else the text the item shows.
+func glassControlItemAccessibilityLabel(_ item: GlassControlGroupComponent.Item) -> String? {
+    if let accessibilityLabel = item.accessibilityLabel {
+        return accessibilityLabel
+    }
+    switch item.content {
+    case let .text(text):
+        return text.isEmpty ? nil : text
+    case let .icon(name):
+        // A standard navigation glyph reads its name ("Close").
+        return ComponentAccessibilityStrings.label(navigationIconName: name)
+    case let .animation(name):
+        // The animated "…" glyph opens a menu.
+        return name == "anim_morewide" ? ComponentAccessibilityStrings.more : nil
+    case .customIcon:
+        return nil
     }
 }

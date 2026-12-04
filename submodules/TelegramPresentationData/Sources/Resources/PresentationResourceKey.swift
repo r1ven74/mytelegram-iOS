@@ -19,6 +19,7 @@ public enum PresentationResourceKey: Int32 {
     case navigationInfoIcon
     case navigationShareIcon
     case navigationSearchIcon
+    case navigationSearchTagIcon
     case navigationCompactSearchIcon
     case navigationCompactSearchWhiteIcon
     case navigationCompactTagsSearchIcon
@@ -64,8 +65,6 @@ public enum PresentationResourceKey: Int32 {
     case itemListCloudFetchIcon
     case itemListCloseIconImage
     case itemListRemoveIconImage
-    case itemListMakeVisibleIcon
-    case itemListMakeInvisibleIcon
     case itemListEditThemeIcon
     case itemListCornersTop
     case itemListCornersBottom
@@ -107,6 +106,7 @@ public enum PresentationResourceKey: Int32 {
     case chatListBadgeBackgroundInactiveMention
     case chatListBadgeBackgroundPinned
     case chatListMutedIcon
+    case chatListHiddenIcon
     case chatListVerifiedIcon
     case chatListPremiumIcon
     case chatListScamRegularIcon
@@ -132,6 +132,14 @@ public enum PresentationResourceKey: Int32 {
     case chatListGiftIcon
     case chatListLocationIcon
     case chatListPollIcon
+    case chatListTodoIcon
+    case chatListGameIcon
+    case chatListCallIncomingIcon
+    case chatListCallOutgoingIcon
+    case chatListCallVideoIncomingIcon
+    case chatListCallVideoOutgoingIcon
+    case chatListVoiceMessageIcon
+    case chatListAudioIcon
     
     case chatListGeneralTopicIcon
     case chatListGeneralTopicTemplateIcon
@@ -337,6 +345,8 @@ public enum PresentationResourceKey: Int32 {
     case storyViewListLikeIcon
     case navigationPostStoryIcon
     case navigationSortIcon
+    case navigationBackIcon
+    case navigationCloseIcon
     
     case chatReplyBackgroundTemplateIncomingImage
     case chatReplyBackgroundTemplateOutgoingDashedImage
@@ -395,6 +405,7 @@ public enum PresentationResourceParameterKey: Hashable {
     case chatListBadgeBackgroundMention(CGFloat)
     case badgeBackgroundReactions(CGFloat)
     case badgeBackgroundInactiveReactions(CGFloat)
+    case badgeBackgroundGram(CGFloat, Bool)
     case badgeBackgroundPollVotes(CGFloat)
     case badgeBackgroundInactivePollVotes(CGFloat)
     case chatListBadgeBackgroundInactiveMention(CGFloat)
@@ -408,6 +419,7 @@ public enum PresentationResourceParameterKey: Hashable {
     
     case chatBubbleLamp(incoming: Bool)
     case chatPsaInfo(color: UInt32)
+    case chatForwardInfoVerifiedIcon(color: UInt32)
     
     case chatMessageCommentsIcon(incoming: Bool)
     case chatMessageCommentsArrowIcon(incoming: Bool)

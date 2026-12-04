@@ -3,15 +3,12 @@ import AVFoundation
 import UIKit
 import Display
 import AsyncDisplayKit
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import AccountContext
-import SolidRoundedButtonNode
 import TelegramPresentationData
 import TelegramUIPreferences
 import TelegramNotices
-import PresentationDataUtils
 import AnimationUI
 import MergeLists
 import MediaResources
@@ -36,10 +33,11 @@ import AnimatedCountLabelNode
 import HexColor
 import QrCodeUI
 import ComponentFlow
+import ButtonComponent
+import ComponentDisplayAdapters
 import GlassBarButtonComponent
 import SheetComponent
 import BundleIconComponent
-import ShareController
 
 private func closeButtonImage(theme: PresentationTheme) -> UIImage? {
     return generateImage(CGSize(width: 30.0, height: 30.0), contextGenerator: { size, context in
@@ -121,6 +119,10 @@ private struct ThemeSettingsThemeEntry: Comparable, Identifiable {
 
 
 private class ThemeSettingsThemeIconItem: ListViewItem {
+    var neighborDescriptor: AnyEquatable {
+        return AnyEquatable.noNeighborInfluence
+    }
+
     let context: AccountContext
     let emoticon: String?
     let emojiFile: TelegramMediaFile?
@@ -147,7 +149,7 @@ private class ThemeSettingsThemeIconItem: ListViewItem {
         self.action = action
     }
     
-    public func nodeConfiguredForParams(async: @escaping (@escaping () -> Void) -> Void, params: ListViewItemLayoutParams, synchronousLoads: Bool, previousItem: ListViewItem?, nextItem: ListViewItem?, completion: @escaping (ListViewItemNode, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
+    public func nodeConfiguredForParams(async: @escaping (@escaping () -> Void) -> Void, params: ListViewItemLayoutParams, synchronousLoads: Bool, neighbors: ListViewItemNeighbors, completion: @escaping (ListViewItemNode, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
         async {
             let node = ThemeSettingsThemeItemIconNode()
             let (nodeLayout, apply) = node.asyncLayout()(self, params)
@@ -164,7 +166,7 @@ private class ThemeSettingsThemeIconItem: ListViewItem {
         }
     }
     
-    public func updateNode(async: @escaping (@escaping () -> Void) -> Void, node: @escaping () -> ListViewItemNode, params: ListViewItemLayoutParams, previousItem: ListViewItem?, nextItem: ListViewItem?, animation: ListViewItemUpdateAnimation, completion: @escaping (ListViewItemNodeLayout, @escaping (ListViewItemApply) -> Void) -> Void) {
+    public func updateNode(async: @escaping (@escaping () -> Void) -> Void, node: @escaping () -> ListViewItemNode, params: ListViewItemLayoutParams, neighbors: ListViewItemNeighbors, animation: ListViewItemUpdateAnimation, completion: @escaping (ListViewItemNodeLayout, @escaping (ListViewItemApply) -> Void) -> Void) {
         Queue.mainQueue().async {
             assert(node() is ThemeSettingsThemeItemIconNode)
             if let nodeValue = node() as? ThemeSettingsThemeItemIconNode {
@@ -245,7 +247,7 @@ private func generateBorderImage(theme: PresentationTheme, bordered: Bool, selec
     if let image = cachedBorderImages[key] {
         return image
     } else {
-        let image = generateImage(CGSize(width: 18.0, height: 18.0), rotatedContext: { size, context in
+        let image = generateImage(CGSize(width: 32.0, height: 32.0), rotatedContext: { size, context in
             let bounds = CGRect(origin: CGPoint(), size: size)
             context.clear(bounds)
 
@@ -271,7 +273,7 @@ private func generateBorderImage(theme: PresentationTheme, bordered: Bool, selec
                 context.setLineWidth(lineWidth)
                 context.strokeEllipse(in: bounds.insetBy(dx: 1.0 + lineWidth / 2.0, dy: 1.0 + lineWidth / 2.0))
             }
-        })?.stretchableImage(withLeftCapWidth: 9, topCapHeight: 9)
+        })?.stretchableImage(withLeftCapWidth: 16, topCapHeight: 16)
         cachedBorderImages[key] = image
         return image
     }
@@ -314,7 +316,7 @@ private final class ThemeSettingsThemeItemIconNode : ListViewItemNode {
         self.imageNode = TransformImageNode()
         self.imageNode.frame = CGRect(origin: CGPoint(), size: CGSize(width: 82.0, height: 108.0))
         self.imageNode.isLayerBacked = true
-        self.imageNode.cornerRadius = 8.0
+        //self.imageNode.cornerRadius = 16.0
         self.imageNode.clipsToBounds = true
         
         self.overlayNode = ASImageNode()
@@ -385,7 +387,7 @@ private final class ThemeSettingsThemeItemIconNode : ListViewItemNode {
         super.selected()
         
         if let animatedStickerNode = self.animatedStickerNode {
-            Queue.mainQueue().after(0.1) {
+            Queue.mainQueue().after(0.1) { [animatedStickerNode, weak self] in
                 if !wasSelected {
                     animatedStickerNode.seekTo(.frameIndex(0))
                     animatedStickerNode.play(firstFrame: false, fromIndex: nil)
@@ -488,7 +490,7 @@ private final class ThemeSettingsThemeItemIconNode : ListViewItemNode {
 
                     let imageSize = CGSize(width: 82.0, height: 108.0)
                     strongSelf.imageNode.frame = CGRect(origin: CGPoint(x: 4.0, y: 6.0), size: imageSize)
-                    let applyLayout = makeImageLayout(TransformImageArguments(corners: ImageCorners(), imageSize: imageSize, boundingSize: imageSize, intrinsicInsets: UIEdgeInsets(), emptyColor: .clear))
+                    let applyLayout = makeImageLayout(TransformImageArguments(corners: ImageCorners(radius: 16.0), imageSize: imageSize, boundingSize: imageSize, intrinsicInsets: UIEdgeInsets(), emptyColor: .clear))
                     applyLayout()
                     
                     strongSelf.overlayNode.frame = strongSelf.imageNode.frame.insetBy(dx: -1.0, dy: -1.0)
@@ -511,7 +513,7 @@ private final class ThemeSettingsThemeItemIconNode : ListViewItemNode {
                             }
                             strongSelf.animatedStickerNode = animatedStickerNode
                             strongSelf.emojiContainerNode.insertSubnode(animatedStickerNode, belowSubnode: strongSelf.placeholderNode)
-                            let pathPrefix = item.context.account.postbox.mediaBox.shortLivedResourceCachePathPrefix(file.resource.id)
+                            let pathPrefix = item.context.engine.resources.shortLivedResourceCachePathPrefix(id: EngineMediaResource.Id(file.resource.id))
                             animatedStickerNode.setup(source: AnimatedStickerResourceSource(account: item.context.account, resource: file.resource), width: 128, height: 128, playbackMode: .still(.start), mode: .direct(cachePathPrefix: pathPrefix))
                             
                             animatedStickerNode.anchorPoint = CGPoint(x: 0.5, y: 1.0)
@@ -519,7 +521,7 @@ private final class ThemeSettingsThemeItemIconNode : ListViewItemNode {
                         animatedStickerNode.autoplay = true
                         animatedStickerNode.visibility = strongSelf.visibilityStatus
                         
-                        strongSelf.stickerFetchedDisposable.set(fetchedMediaResource(mediaBox: item.context.account.postbox.mediaBox, userLocation: .other, userContentType: .sticker, reference: MediaResourceReference.media(media: .standalone(media: file), resource: file.resource)).startStrict())
+                        strongSelf.stickerFetchedDisposable.set(item.context.engine.resources.fetch(reference: MediaResourceReference.media(media: .standalone(media: file), resource: file.resource), userLocation: .other, userContentType: .sticker).startStrict())
                         
                         let thumbnailDimensions = PixelDimensions(width: 512, height: 512)
                         strongSelf.placeholderNode.update(backgroundColor: nil, foregroundColor: UIColor(rgb: 0xffffff, alpha: 0.2), shimmeringColor: UIColor(rgb: 0xffffff, alpha: 0.3), data: file.immediateThumbnailData, size: emojiFrame.size, enableEffect: item.context.sharedContext.energyUsageSettings.fullTranslucency, imageSize: thumbnailDimensions.cgSize)
@@ -571,8 +573,8 @@ public final class ChatQrCodeScreenImpl: ViewController, ChatQrCodeScreen {
     public static let themeCrossfadeDelay: Double = 0.05
     
     public enum Subject {
-        case peer(peer: Peer, threadId: Int64?, temporary: Bool)
-        case messages([Message])
+        case peer(peer: EnginePeer, threadId: Int64?, temporary: Bool)
+        case messages([EngineMessage])
         
         public var fileName: String {
             switch self {
@@ -580,7 +582,7 @@ public final class ChatQrCodeScreenImpl: ViewController, ChatQrCodeScreen {
                 var result: String
                 if let addressName = peer.addressName, !addressName.isEmpty {
                     result = "t_me-\(peer.addressName ?? "")"
-                } else if let peer = peer as? TelegramUser {
+                } else if case let .user(peer) = peer {
                     result = "t_me-\(peer.phone ?? "")"
                 } else {
                     result = "t_me-\(Int32.random(in: 0 ..< Int32.max))"
@@ -770,8 +772,11 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
     private let switchThemeButtonNode: HighlightTrackingButtonNode
     private let animationContainerNode: ASDisplayNode
     private var animationNode: AnimationNode
-    private let doneButton: SolidRoundedButtonNode
-    private let scanButton: SolidRoundedButtonNode
+    private let doneButton = ComponentView<Empty>()
+    private let scanButton = ComponentView<Empty>()
+    private let doneButtonTitle: String
+    private let scanButtonTitle: String
+    private let fileName: String
     
     private let listNode: ListView
     private var entries: [ThemeSettingsThemeEntry]?
@@ -811,11 +816,20 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         self.context = context
         self.controller = controller
         self.presentationData = presentationData
+        self.fileName = controller.subject.fileName
+        self.scanButtonTitle = presentationData.strings.PeerInfo_QRCode_Scan
+        switch controller.subject {
+        case .peer:
+            self.doneButtonTitle = presentationData.strings.InviteLink_QRCode_Share
+        case .messages:
+            self.doneButtonTitle = presentationData.strings.Share_ShareMessage
+        }
         
         self.wrappingScrollNode = ASScrollNode()
         self.wrappingScrollNode.view.alwaysBounceVertical = true
         self.wrappingScrollNode.view.delaysContentTouches = false
         self.wrappingScrollNode.view.canCancelContentTouches = true
+        self.wrappingScrollNode.view.scrollsToTop = false
         
         self.scrollNodeContentNode = ASDisplayNode()
         self.scrollNodeContentNode.clipsToBounds = true
@@ -870,19 +884,7 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         
         self.animationNode = AnimationNode(animation: self.isDarkAppearance ? "anim_sun_reverse" : "anim_sun", colors: iconColors(theme: self.presentationData.theme), scale: 1.0)
         self.animationNode.isUserInteractionEnabled = false
-        
-        self.doneButton = SolidRoundedButtonNode(theme: SolidRoundedButtonTheme(theme: self.presentationData.theme), glass: true, height: 52.0, cornerRadius: 26.0)
-        switch controller.subject {
-        case .peer:
-            self.doneButton.title = self.presentationData.strings.InviteLink_QRCode_Share
-        case .messages:
-            self.doneButton.title = self.presentationData.strings.Share_ShareMessage
-        }
-        
-        self.scanButton = SolidRoundedButtonNode(theme: SolidRoundedButtonTheme(backgroundColor: .clear, foregroundColor: self.presentationData.theme.actionSheet.controlAccentColor), font: .regular, height: 42.0, cornerRadius: 0.0)
-        self.scanButton.title = presentationData.strings.PeerInfo_QRCode_Scan
-        self.scanButton.icon = UIImage(bundleImageName: "Settings/ScanQr")
-        
+
         self.listNode = ListViewImpl()
         self.listNode.transform = CATransform3DMakeRotation(-CGFloat.pi / 2.0, 0.0, 0.0, 1.0)
         
@@ -903,8 +905,6 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         
         self.contentContainerNode.addSubnode(self.titleNode)
         self.contentContainerNode.addSubnode(self.segmentedNode)
-        self.contentContainerNode.addSubnode(self.doneButton)
-        self.contentContainerNode.addSubnode(self.scanButton)
         
         self.topContentContainerNode.addSubnode(self.animationContainerNode)
         self.animationContainerNode.addSubnode(self.animationNode)
@@ -925,74 +925,6 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
                 videoNode.pause()
                 videoNode.seek(0)
             }
-        }
-        
-        let fileName = controller.subject.fileName
-        self.doneButton.pressed = { [weak self] in
-            guard let strongSelf = self else {
-                return
-            }
-            strongSelf.doneButton.isUserInteractionEnabled = false
-            
-            if strongSelf.segmentedNode.selectedIndex == 0 {
-                strongSelf.contentNode.generateVideo { [weak self] url in
-                    if let strongSelf = self {
-                        let tempFilePath = NSTemporaryDirectory() + "\(fileName).mp4"
-                        try? FileManager.default.removeItem(atPath: tempFilePath)
-                        let tempFileUrl = URL(fileURLWithPath: tempFilePath)
-                        try? FileManager.default.moveItem(at: url, to: tempFileUrl)
-                        
-                        let activityController = UIActivityViewController(activityItems: [tempFileUrl], applicationActivities: [ShareToInstagramActivity(context: strongSelf.context)])
-                        activityController.completionWithItemsHandler = { [weak self] _, finished, _, _ in
-                            if let strongSelf = self {
-                                if finished {
-                                    strongSelf.completion?(strongSelf.selectedEmoticon)
-                                } else {
-                                    strongSelf.doneButton.isUserInteractionEnabled = true
-                                }
-                            }
-                        }
-                        if let window = strongSelf.view.window {
-                            activityController.popoverPresentationController?.sourceView = window
-                            activityController.popoverPresentationController?.sourceRect = CGRect(origin: CGPoint(x: window.bounds.width / 2.0, y: window.bounds.size.height - 1.0), size: CGSize(width: 1.0, height: 1.0))
-                        }
-                        context.sharedContext.applicationBindings.presentNativeController(activityController)
-                    }
-                }
-            } else {
-                strongSelf.contentNode.generateImage { [weak self] image in
-                    if let strongSelf = self, let image = image, let jpgData = image.jpegData(compressionQuality: 0.9) {
-                        let tempFilePath = NSTemporaryDirectory() + "\(fileName).jpg"
-                        try? FileManager.default.removeItem(atPath: tempFilePath)
-                        let tempFileUrl = URL(fileURLWithPath: tempFilePath)
-                        try? jpgData.write(to: tempFileUrl)
-
-                        let activityController = UIActivityViewController(activityItems: [tempFileUrl], applicationActivities: [ShareToInstagramActivity(context: strongSelf.context)])
-                        activityController.completionWithItemsHandler = { [weak self] _, finished, _, _ in
-                            if let strongSelf = self {
-                                if finished {
-                                    strongSelf.completion?(strongSelf.selectedEmoticon)
-                                } else {
-                                    strongSelf.doneButton.isUserInteractionEnabled = true
-                                }
-                            }
-                        }
-                        if let window = strongSelf.view.window {
-                            activityController.popoverPresentationController?.sourceView = window
-                            activityController.popoverPresentationController?.sourceRect = CGRect(origin: CGPoint(x: window.bounds.width / 2.0, y: window.bounds.size.height - 1.0), size: CGSize(width: 1.0, height: 1.0))
-                        }
-                        context.sharedContext.applicationBindings.presentNativeController(activityController)
-                    }
-                }
-            }
-        }
-        
-        self.scanButton.pressed = { [weak self] in
-            guard let self else {
-                return
-            }
-            let controller = QrCodeScanScreen(context: self.context, subject: .peer)
-            self.controller?.push(controller)
         }
         
         let animatedEmojiStickers = context.engine.stickers.loadedStickerPack(reference: .animatedEmoji, forceActualized: false)
@@ -1135,14 +1067,14 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
                         let path = accountManager.mediaBox.cachedRepresentationCompletePath(file.file.resource.id, representation: CachedPreparedPatternWallpaperRepresentation())
                         if !FileManager.default.fileExists(atPath: path) {
                             let accountFullSizeData = Signal<(Data?, Bool), NoError> { subscriber in
-                                let accountResource = account.postbox.mediaBox.cachedResourceRepresentation(file.file.resource, representation: CachedPreparedPatternWallpaperRepresentation(), complete: false, fetch: true)
+                                let accountResource = TelegramEngine(account: account).resources.cachedRepresentation(resource: EngineMediaResource(file.file.resource), representation: CachedPreparedPatternWallpaperRepresentation(), complete: false, fetch: true)
                                 
-                                let fetchedFullSize = fetchedMediaResource(mediaBox: account.postbox.mediaBox, userLocation: .other, userContentType: MediaResourceUserContentType(file: file.file), reference: .media(media: .standalone(media: file.file), resource: file.file.resource))
+                                let fetchedFullSize = TelegramEngine(account: account).resources.fetch(reference: .media(media: .standalone(media: file.file), resource: file.file.resource), userLocation: .other, userContentType: MediaResourceUserContentType(file: file.file))
                                 let fetchedFullSizeDisposable = fetchedFullSize.start()
                                 let fullSizeDisposable = accountResource.start(next: { next in
-                                    subscriber.putNext((next.size == 0 ? nil : try? Data(contentsOf: URL(fileURLWithPath: next.path), options: []), next.complete))
+                                    subscriber.putNext((next.availableSize == 0 ? nil : try? Data(contentsOf: URL(fileURLWithPath: next.path), options: []), next.isComplete))
                                     
-                                    if next.complete, let data = try? Data(contentsOf: URL(fileURLWithPath: next.path), options: .mappedRead) {
+                                    if next.isComplete, let data = try? Data(contentsOf: URL(fileURLWithPath: next.path), options: .mappedRead) {
                                         accountManager.mediaBox.storeCachedResourceRepresentation(file.file.resource, representation: CachedPreparedPatternWallpaperRepresentation(), data: data)
                                     }
                                 }, error: subscriber.putError, completed: subscriber.putCompletion)
@@ -1259,8 +1191,6 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         }
         
         self.cancelButtonNode.setImage(closeButtonImage(theme: self.presentationData.theme), for: .normal)
-        self.doneButton.updateTheme(SolidRoundedButtonTheme(theme: self.presentationData.theme))
-        self.scanButton.updateTheme(SolidRoundedButtonTheme(backgroundColor: .clear, foregroundColor: self.presentationData.theme.actionSheet.controlAccentColor))
         
         let previousIconColors = iconColors(theme: previousTheme)
         let newIconColors = iconColors(theme: self.presentationData.theme)
@@ -1269,7 +1199,11 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
             let themeCrossfadeDuration: Double = 0.3
             let themeCrossfadeDelay: Double = 0.25
             
-            Queue.mainQueue().after(themeCrossfadeDelay) {
+            Queue.mainQueue().after(themeCrossfadeDelay) { [weak self] in
+                guard let self else {
+                    return
+                }
+
                 self.switchThemeIconAnimator = DisplayLinkAnimator(duration: themeCrossfadeDuration * UIView.animationDurationFactor(), from: 0.0, to: 1.0, update: { [weak self] value in
                     self?.animationNode.setColors(colors: interpolateColors(from: previousIconColors, to: newIconColors, fraction: value))
                 }, completion: { [weak self] in
@@ -1297,6 +1231,67 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
     
     @objc private func cancelButtonPressed() {
         self.cancel?()
+    }
+
+    private func doneButtonPressed() {
+        self.doneButton.view?.isUserInteractionEnabled = false
+
+        if self.segmentedNode.selectedIndex == 0 {
+            self.contentNode.generateVideo { [weak self] url in
+                if let strongSelf = self {
+                    let tempFilePath = NSTemporaryDirectory() + "\(strongSelf.fileName).mp4"
+                    try? FileManager.default.removeItem(atPath: tempFilePath)
+                    let tempFileUrl = URL(fileURLWithPath: tempFilePath)
+                    try? FileManager.default.moveItem(at: url, to: tempFileUrl)
+
+                    let activityController = UIActivityViewController(activityItems: [tempFileUrl], applicationActivities: [ShareToInstagramActivity(context: strongSelf.context)])
+                    activityController.completionWithItemsHandler = { [weak self] _, finished, _, _ in
+                        if let strongSelf = self {
+                            if finished {
+                                strongSelf.completion?(strongSelf.selectedEmoticon)
+                            } else {
+                                strongSelf.doneButton.view?.isUserInteractionEnabled = true
+                            }
+                        }
+                    }
+                    if let window = strongSelf.view.window {
+                        activityController.popoverPresentationController?.sourceView = window
+                        activityController.popoverPresentationController?.sourceRect = CGRect(origin: CGPoint(x: window.bounds.width / 2.0, y: window.bounds.size.height - 1.0), size: CGSize(width: 1.0, height: 1.0))
+                    }
+                    strongSelf.context.sharedContext.applicationBindings.presentNativeController(activityController)
+                }
+            }
+        } else {
+            self.contentNode.generateImage { [weak self] image in
+                if let strongSelf = self, let image = image, let jpgData = image.jpegData(compressionQuality: 0.9) {
+                    let tempFilePath = NSTemporaryDirectory() + "\(strongSelf.fileName).jpg"
+                    try? FileManager.default.removeItem(atPath: tempFilePath)
+                    let tempFileUrl = URL(fileURLWithPath: tempFilePath)
+                    try? jpgData.write(to: tempFileUrl)
+
+                    let activityController = UIActivityViewController(activityItems: [tempFileUrl], applicationActivities: [ShareToInstagramActivity(context: strongSelf.context)])
+                    activityController.completionWithItemsHandler = { [weak self] _, finished, _, _ in
+                        if let strongSelf = self {
+                            if finished {
+                                strongSelf.completion?(strongSelf.selectedEmoticon)
+                            } else {
+                                strongSelf.doneButton.view?.isUserInteractionEnabled = true
+                            }
+                        }
+                    }
+                    if let window = strongSelf.view.window {
+                        activityController.popoverPresentationController?.sourceView = window
+                        activityController.popoverPresentationController?.sourceRect = CGRect(origin: CGPoint(x: window.bounds.width / 2.0, y: window.bounds.size.height - 1.0), size: CGSize(width: 1.0, height: 1.0))
+                    }
+                    strongSelf.context.sharedContext.applicationBindings.presentNativeController(activityController)
+                }
+            }
+        }
+    }
+
+    private func scanButtonPressed() {
+        let controller = QrCodeScanScreen(context: self.context, subject: .peer)
+        self.controller?.push(controller)
     }
 
     @objc private func switchThemePressed() {
@@ -1352,11 +1347,12 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
             })
         }
         
-//        Queue.mainQueue().after(ChatQrCodeScreenImpl.themeCrossfadeDelay) {
-//            let previousColor = self.contentBackgroundNode.backgroundColor ?? .clear
-//            self.contentBackgroundNode.backgroundColor = self.presentationData.theme.actionSheet.opaqueItemBackgroundColor
-//            self.contentBackgroundNode.layer.animate(from: previousColor.cgColor, to: (self.contentBackgroundNode.backgroundColor ?? .clear).cgColor, keyPath: "backgroundColor", timingFunction: CAMediaTimingFunctionName.linear.rawValue, duration: ChatQrCodeScreenImpl.themeCrossfadeDuration)
-//        }
+        if let snapshotView = self.contentBackgroundView.snapshotView(afterScreenUpdates: false) {
+            self.contentBackgroundView.superview?.insertSubview(snapshotView, aboveSubview: self.contentBackgroundView)
+            snapshotView.layer.animateAlpha(from: 1.0, to: 0.0, duration: ChatQrCodeScreenImpl.themeCrossfadeDuration, delay: ChatQrCodeScreenImpl.themeCrossfadeDelay, timingFunction: CAMediaTimingFunctionName.linear.rawValue, removeOnCompletion: false, completion: { [weak snapshotView] _ in
+                snapshotView?.removeFromSuperview()
+            })
+        }
                 
         if let snapshotView = self.contentContainerNode.view.snapshotView(afterScreenUpdates: false) {
             snapshotView.frame = self.contentContainerNode.frame
@@ -1379,7 +1375,7 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         let offset = self.bounds.size.height - self.contentBackgroundView.frame.minY
         
         if let (layout, _) = self.containerLayout {
-            self.scrollNodeContentNode.cornerRadius = layout.deviceMetrics.screenCornerRadius
+            self.setScrollContentCornerRadii(layout.screenCornerRadii)
         }
         
         let transition = ContainedViewLayoutTransition.animated(duration: 0.4, curve: .spring)
@@ -1388,7 +1384,7 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         transition.animateView({
             self.bounds = targetBounds
         }, completion: { _ in
-            self.scrollNodeContentNode.cornerRadius = 0.0
+            self.setScrollContentCornerRadii(CornerRadii(uniform: 0.0))
         })
     }
     
@@ -1425,25 +1421,48 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         guard let (layout, _) = self.containerLayout else {
             return
         }
-        self.scrollNodeContentNode.cornerRadius = layout.deviceMetrics.screenCornerRadius
+        self.setScrollContentCornerRadii(layout.screenCornerRadii)
     }
     
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        self.scrollNodeContentNode.cornerRadius = 0.0
+        self.setScrollContentCornerRadii(CornerRadii(uniform: 0.0))
+    }
+    
+    private var scrollContentUsesCornerRadii = false
+    
+    /// The moving content follows the screen's corners. They differ per corner on iPhone Duo's cover screen (8pt on
+    /// the hinge side, 59pt outside), where the OS has per-corner radii; elsewhere one radius, as before.
+    private func setScrollContentCornerRadii(_ radii: CornerRadii) {
+        if !radii.isUniform, CALayer.cornerRadiiSupported {
+            self.scrollContentUsesCornerRadii = true
+            self.scrollNodeContentNode.layer.setCornerRadii(radii)
+        } else {
+            let radius = max(max(radii.topLeft, radii.topRight), max(radii.bottomLeft, radii.bottomRight))
+            if self.scrollContentUsesCornerRadii {
+                self.scrollContentUsesCornerRadii = false
+                self.scrollNodeContentNode.layer.setCornerRadii(CornerRadii(uniform: radius))
+            }
+            self.scrollNodeContentNode.cornerRadius = radius
+        }
     }
     
     public func containerLayoutUpdated(_ layout: ContainerViewLayout, navigationBarHeight: CGFloat, transition: ContainedViewLayoutTransition) {
         self.containerLayout = (layout, navigationBarHeight)
         
-        var insets = layout.insets(options: [.statusBar, .input])
         let cleanInsets = layout.insets(options: [.statusBar])
-        insets.top = max(10.0, insets.top)
         
-        let bottomInset: CGFloat = 10.0 + cleanInsets.bottom
         let titleHeight: CGFloat = 54.0
-        let contentHeight = titleHeight + bottomInset + 188.0 + 52.0
+        let buttonHeight: CGFloat = 52.0
+        let buttonSpacing: CGFloat = 8.0
+        let buttonInsets = ContainerViewLayout.concentricInsets(bottomInset: cleanInsets.bottom, innerDiameter: buttonHeight, sideInset: 30.0)
+        let contentHeight = titleHeight + 10.0 + 188.0 + buttonHeight + buttonSpacing + buttonInsets.bottom
         
-        let width = horizontalContainerFillingSizeForLayout(layout: layout, sideInset: 0.0)
+        var width = horizontalContainerFillingSizeForLayout(layout: layout, sideInset: 0.0)
+        if case .iPhoneDuo = layout.deviceMetrics, case .compact = layout.metrics.widthClass {
+            // iPhone Duo's screens are wider than the 440pt cap for compact layouts (466pt folded, 669pt unfolded),
+            // which left the sheet ~20pt from each edge. It spans the screen like the other glass sheets, 6pt in.
+            width = layout.size.width
+        }
         
         let sideInset = floor((layout.size.width - width) / 2.0)
         let contentContainerFrame = CGRect(origin: CGPoint(x: sideInset, y: layout.size.height - contentHeight - 6.0), size: CGSize(width: width, height: contentHeight)).insetBy(dx: 6.0, dy: 0.0)
@@ -1456,17 +1475,17 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
     
         transition.updateFrame(node: self.backgroundNode, frame: backgroundFrame)
         
-        self.contentBackgroundView.update(size: contentFrame.size, color: self.presentationData.theme.actionSheet.opaqueItemBackgroundColor, topCornerRadius: 38.0, bottomCornerRadius: layout.deviceMetrics.screenCornerRadius - 2.0, transition: .immediate)
+        self.contentBackgroundView.update(size: contentFrame.size, color: self.presentationData.theme.actionSheet.opaqueItemBackgroundColor, topCornerRadius: 38.0, bottomCornerRadius: layout.deviceMetrics.screenCornerRadius - 2.0, bottomCornerRadii: layout.screenCornerRadii.sheetBottomCornerRadii(inset: 2.0), transition: .immediate)
         transition.updateFrame(view: self.contentBackgroundView, frame: CGRect(origin: CGPoint(), size: backgroundFrame.size))
         
-        let barButtonSize = CGSize(width: 40.0, height: 40.0)
+        let barButtonSize = CGSize(width: 44.0, height: 44.0)
         let cancelButtonSize = self.cancelButton.update(
             transition: .immediate,
             component: AnyComponent(GlassBarButtonComponent(
                 size: barButtonSize,
-                backgroundColor: self.presentationData.theme.rootController.navigationBar.glassBarButtonBackgroundColor,
+                backgroundColor: nil,
                 isDark: self.presentationData.theme.overallDarkAppearance,
-                state: .generic,
+                state: .glass,
                 component: AnyComponentWithIdentity(id: "close", component: AnyComponent(
                     BundleIconComponent(
                         name: "Navigation/Close",
@@ -1480,7 +1499,12 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
             environment: {},
             containerSize: barButtonSize
         )
-        let cancelButtonFrame = CGRect(origin: CGPoint(x: 16.0, y: 16.0), size: cancelButtonSize)
+        #if targetEnvironment(macCatalyst)
+        let cancelX = contentFrame.width - 16.0 - barButtonSize.width - 8.0 - cancelButtonSize.width
+        #else
+        let cancelX: CGFloat = 16.0
+        #endif
+        let cancelButtonFrame = CGRect(origin: CGPoint(x: cancelX, y: 16.0), size: cancelButtonSize)
         if let view = self.cancelButton.view {
             if view.superview == nil {
                 self.topContentContainerNode.view.addSubview(view)
@@ -1493,9 +1517,9 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
             transition: .immediate,
             component: AnyComponent(GlassBarButtonComponent(
                 size: barButtonSize,
-                backgroundColor: self.presentationData.theme.rootController.navigationBar.glassBarButtonBackgroundColor,
+                backgroundColor: nil,
                 isDark: self.presentationData.theme.overallDarkAppearance,
-                state: .generic,
+                state: .glass,
                 component: AnyComponentWithIdentity(id: "switchTheme", component: AnyComponent(
                     Rectangle(color: .clear)
                 )),
@@ -1517,14 +1541,28 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         }
         
         transition.updateFrame(node: self.wrappingScrollNode, frame: CGRect(origin: CGPoint(), size: layout.size))
-        transition.updateFrame(node: self.scrollNodeContentNode, frame: CGRect(origin: CGPoint(), size: CGSize(width: layout.size.width, height: layout.size.height + 2000.0)))
+        transition.updateFrame(node: self.scrollNodeContentNode, frame: CGRect(origin: CGPoint(), size: CGSize(width: layout.size.width, height: layout.size.height)))
         
-        let titleSize = self.titleNode.measure(CGSize(width: width - 90.0, height: titleHeight))
-        let titleFrame = CGRect(origin: CGPoint(x: floor((contentFrame.width - titleSize.width) / 2.0), y: 36.0 - titleSize.height / 2.0), size: titleSize)
+        #if targetEnvironment(macCatalyst)
+        let windowInset = catalystWindowControlsInset(in: self.view, rowTop: contentFrame.minY + 16.0)
+        let leading = max(16.0, windowInset - contentFrame.minX)
+        let trailing = cancelButtonFrame.minX - 8.0
+        let maxTitleWidth = max(0.0, trailing - leading)
+        let segmentedMinimum = min(160.0, maxTitleWidth)
+        func titleOrigin(width: CGFloat) -> CGFloat {
+            return floor(max(leading, min((contentFrame.width - width) / 2.0, trailing - width)))
+        }
+        #else
+        let maxTitleWidth = width - 90.0
+        let segmentedMinimum: CGFloat = 160.0
+        func titleOrigin(width: CGFloat) -> CGFloat { return floor((contentFrame.width - width) / 2.0) }
+        #endif
+        let titleSize = self.titleNode.measure(CGSize(width: maxTitleWidth, height: titleHeight))
+        let titleFrame = CGRect(origin: CGPoint(x: titleOrigin(width: titleSize.width), y: 36.0 - titleSize.height / 2.0), size: titleSize)
         transition.updateFrame(node: self.titleNode, frame: titleFrame)
         
-        let segmentedSize = self.segmentedNode.updateLayout(.sizeToFit(maximumWidth: width - 90.0, minimumWidth: 160.0, height: 32.0), transition: transition)
-        transition.updateFrame(node: self.segmentedNode, frame: CGRect(origin: CGPoint(x: floor((contentFrame.width - segmentedSize.width) / 2.0), y: 12.0), size: segmentedSize))
+        let segmentedSize = self.segmentedNode.updateLayout(.sizeToFit(maximumWidth: maxTitleWidth, minimumWidth: segmentedMinimum, height: 32.0), transition: transition)
+        transition.updateFrame(node: self.segmentedNode, frame: CGRect(origin: CGPoint(x: titleOrigin(width: segmentedSize.width), y: 12.0), size: segmentedSize))
                 
         let switchThemeSize = CGSize(width: 44.0, height: 44.0)
         let switchThemeFrame = CGRect(origin: CGPoint(x: 3.0, y: 6.0), size: switchThemeSize)
@@ -1536,12 +1574,83 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         let cancelFrame = CGRect(origin: CGPoint(x: contentFrame.width - cancelSize.width - 3.0, y: 6.0), size: cancelSize)
         transition.updateFrame(node: self.cancelButtonNode, frame: cancelFrame)
         
-        let buttonInset: CGFloat = 30.0
-        let scanButtonHeight = self.scanButton.updateLayout(width: contentFrame.width - buttonInset * 2.0, transition: transition)
-        transition.updateFrame(node: self.scanButton, frame: CGRect(x: buttonInset, y: contentHeight - scanButtonHeight - insets.bottom, width: contentFrame.width, height: scanButtonHeight))
+        let buttonTransition = ComponentTransition(transition)
+        let buttonWidth = contentFrame.width - buttonInsets.left - buttonInsets.right
+        let primaryBackgroundColor = self.presentationData.theme.list.itemCheckColors.fillColor
+        let primaryForegroundColor = self.presentationData.theme.list.itemCheckColors.foregroundColor
+        let doneButtonSize = self.doneButton.update(
+            transition: buttonTransition,
+            component: AnyComponent(ButtonComponent(
+                background: ButtonComponent.Background(
+                    style: .glass,
+                    color: primaryBackgroundColor,
+                    foreground: primaryForegroundColor,
+                    pressedColor: primaryBackgroundColor.withMultipliedAlpha(0.8)
+                ),
+                content: AnyComponentWithIdentity(id: AnyHashable(0 as Int), component: AnyComponent(
+                    Text(text: self.doneButtonTitle, font: Font.semibold(17.0), color: primaryForegroundColor)
+                )),
+                isEnabled: true,
+                displaysProgress: false,
+                action: { [weak self] in
+                    self?.doneButtonPressed()
+                }
+            )),
+            environment: {},
+            containerSize: CGSize(width: buttonWidth, height: buttonHeight)
+        )
+
+        let secondaryForegroundColor = self.presentationData.theme.list.itemCheckColors.fillColor
+        let scanButtonContents: [AnyComponentWithIdentity<Empty>] = [
+            AnyComponentWithIdentity(id: "icon", component: AnyComponent(
+                BundleIconComponent(name: "Settings/ScanQr", tintColor: secondaryForegroundColor)
+            )),
+            AnyComponentWithIdentity(id: "text", component: AnyComponent(
+                Text(text: self.scanButtonTitle, font: Font.semibold(17.0), color: secondaryForegroundColor)
+            ))
+        ]
+        let scanButtonSize = self.scanButton.update(
+            transition: buttonTransition,
+            component: AnyComponent(ButtonComponent(
+                background: ButtonComponent.Background(
+                    style: .glass,
+                    color: secondaryForegroundColor.withMultipliedAlpha(0.1),
+                    foreground: secondaryForegroundColor,
+                    pressedColor: secondaryForegroundColor.withMultipliedAlpha(0.8)
+                ),
+                content: AnyComponentWithIdentity(id: AnyHashable(0 as Int), component: AnyComponent(
+                    HStack(scanButtonContents, spacing: 6.0)
+                )),
+                isEnabled: true,
+                displaysProgress: false,
+                action: { [weak self] in
+                    self?.scanButtonPressed()
+                }
+            )),
+            environment: {},
+            containerSize: CGSize(width: buttonWidth, height: buttonHeight)
+        )
         
-        let doneButtonHeight = self.doneButton.updateLayout(width: contentFrame.width - buttonInset * 2.0, transition: transition)
-        transition.updateFrame(node: self.doneButton, frame: CGRect(x: buttonInset, y: contentHeight - doneButtonHeight - scanButtonHeight - 10.0 - insets.bottom, width: contentFrame.width, height: doneButtonHeight))
+        let scanButtonFrame = CGRect(origin: CGPoint(x: buttonInsets.left, y: contentHeight - scanButtonSize.height - buttonInsets.bottom), size: scanButtonSize)
+        let doneButtonFrame = CGRect(origin: CGPoint(x: buttonInsets.left, y: scanButtonFrame.minY - buttonSpacing - doneButtonSize.height), size: doneButtonSize)
+        if let doneButtonView = self.doneButton.view {
+            if doneButtonView.superview == nil {
+                self.contentContainerNode.view.addSubview(doneButtonView)
+            }
+            doneButtonView.isAccessibilityElement = true
+            doneButtonView.accessibilityLabel = self.doneButtonTitle
+            doneButtonView.accessibilityTraits = [.button]
+            transition.updateFrame(view: doneButtonView, frame: doneButtonFrame)
+        }
+        if let scanButtonView = self.scanButton.view {
+            if scanButtonView.superview == nil {
+                self.contentContainerNode.view.addSubview(scanButtonView)
+            }
+            scanButtonView.isAccessibilityElement = true
+            scanButtonView.accessibilityLabel = self.scanButtonTitle
+            scanButtonView.accessibilityTraits = [.button]
+            transition.updateFrame(view: scanButtonView, frame: scanButtonFrame)
+        }
                 
         transition.updateFrame(node: self.contentContainerNode, frame: contentContainerFrame)
         transition.updateFrame(node: self.topContentContainerNode, frame: contentContainerFrame)
@@ -1556,6 +1665,14 @@ private class ChatQrCodeScreenNode: ViewControllerTracingNode, ASScrollViewDeleg
         self.listNode.position = CGPoint(x: contentSize.width / 2.0, y: contentSize.height / 2.0 + titleHeight + 12.0)
         self.listNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous], scrollToItem: nil, updateSizeAndInsets: ListViewUpdateSizeAndInsets(size: CGSize(width: contentSize.height, height: contentSize.width), insets: listInsets, duration: 0.0, curve: .Default(duration: nil)), stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
         
+        self.contentNode.sideInsets = UIEdgeInsets(top: 0.0, left: layout.safeInsets.left, bottom: 0.0, right: layout.safeInsets.right)
+        if let qrContentNode = self.contentNode as? QrContentNode {
+            if case .iPhoneDuo = layout.deviceMetrics {
+                qrContentNode.fitsCardToAvailableHeight = true
+            } else {
+                qrContentNode.fitsCardToAvailableHeight = false
+            }
+        }
         self.contentNode.updateLayout(size: layout.size, topInset: 44.0, bottomInset: contentHeight, transition: transition)
         transition.updateFrame(node: self.contentNode, frame: CGRect(origin: CGPoint(), size: layout.size))
     }
@@ -1572,17 +1689,22 @@ private protocol ContentNode: ASDisplayNode {
     func generateVideo(completion: @escaping (URL) -> Void)
     func update(theme: PresentationTheme, wallpaper: TelegramWallpaper, isDarkAppearance: Bool, selectedEmoticon: String?)
     func updateLayout(size: CGSize, topInset: CGFloat, bottomInset: CGFloat, transition: ContainedViewLayoutTransition)
+    /// The side safe insets; content is centered in the band between them.
+    var sideInsets: UIEdgeInsets { get set }
 }
 
 private class QrContentNode: ASDisplayNode, ContentNode {
     private let context: AccountContext
-    private let peer: Peer
+    private let peer: EnginePeer
     private let threadId: Int64?
     private let isStatic: Bool
     private let temporary: Bool
     
     fileprivate let containerNode: ASDisplayNode
     fileprivate let wallpaperBackgroundNode: WallpaperBackgroundNode
+    var sideInsets: UIEdgeInsets = .zero
+    /// iPhone Duo: scale the card down when it and its avatar do not fit above the sheet (the 678pt folded screen).
+    var fitsCardToAvailableHeight = false
     private let codeBackgroundNode: ASDisplayNode
     private let codeForegroundNode: ASDisplayNode
     private var codeForegroundContentNode: ASDisplayNode?
@@ -1618,7 +1740,7 @@ private class QrContentNode: ASDisplayNode, ContentNode {
     private var tokenUpdated = false
     var requestNextToken: () -> Void = {}
     
-    init(context: AccountContext, peer: Peer, threadId: Int64?, isStatic: Bool = false, temporary: Bool) {
+    init(context: AccountContext, peer: EnginePeer, threadId: Int64?, isStatic: Bool = false, temporary: Bool) {
         self.context = context
         self.peer = peer
         self.threadId = threadId
@@ -1706,7 +1828,7 @@ private class QrContentNode: ASDisplayNode, ContentNode {
         
         self.avatarNode = ImageNode()
         self.avatarNode.displaysAsynchronously = false
-        self.avatarNode.setSignal(peerAvatarCompleteImage(account: context.account, peer: EnginePeer(peer), size: CGSize(width: 180.0, height: 180.0), font: avatarPlaceholderFont(size: 78.0), fullSize: true))
+        self.avatarNode.setSignal(peerAvatarCompleteImage(account: context.account, peer: peer, size: CGSize(width: 180.0, height: 180.0), font: avatarPlaceholderFont(size: 78.0), fullSize: true))
         
         super.init()
         
@@ -1739,9 +1861,9 @@ private class QrContentNode: ASDisplayNode, ContentNode {
         var codeLink: String
         if let addressName = peer.addressName, !addressName.isEmpty {
             codeLink = "https://t.me/\(peer.addressName ?? "")"
-        } else if let peer = peer as? TelegramUser {
+        } else if case let .user(peer) = peer {
             codeLink = "https://t.me/+\(peer.phone ?? "")"
-        } else if let _ = peer as? TelegramChannel {
+        } else if case .channel = peer {
             codeLink = "https://t.me/c/\(peer.id.id._internalGetInt64Value())"
         } else {
             codeLink = ""
@@ -1960,10 +2082,10 @@ private class QrContentNode: ASDisplayNode, ContentNode {
         let textLength = self.codeTextNode.attributedText?.string.count ?? 0
         
         var topInset = topInset
-        let avatarSize: CGSize
+        var avatarSize: CGSize
         let codeInset: CGFloat
-        let imageSide: CGFloat
-        let fontSize: CGFloat
+        var imageSide: CGFloat
+        var fontSize: CGFloat
         if size.width > 320.0 {
             avatarSize = CGSize(width: 100.0, height: 100.0)
             codeInset = 45.0
@@ -1996,11 +2118,33 @@ private class QrContentNode: ASDisplayNode, ContentNode {
             }
         }
         
+        // Centered in the band between the side safe insets (iPhone Duo's side strip, beside the status
+        // corner); with equal insets this is the full width's center.
+        let bandWidth = size.width - self.sideInsets.left - self.sideInsets.right
+        var codeBackgroundWidth = min(300.0, bandWidth - codeInset * 2.0)
+        var codeBackgroundY = topInset + floor((size.height - bottomInset - floor(codeBackgroundWidth * 1.1)) / 2.0)
+        if self.fitsCardToAvailableHeight {
+            // iPhone Duo's folded screen is 678pt tall: the card with the avatar above it (391pt) is taller than the
+            // space above the sheet (302pt), so the avatar ran off the top and the username went under the sheet. The
+            // card, code, avatar and text scale down together to fit, centred in that space.
+            let margin: CGFloat = 16.0
+            let availableHeight = size.height - bottomInset - margin * 2.0
+            let blockHeight = floor(codeBackgroundWidth * 1.1) + floor(avatarSize.height * 0.7)
+            if blockHeight > availableHeight {
+                let scale = max(0.5, availableHeight / blockHeight)
+                codeBackgroundWidth = floor(codeBackgroundWidth * scale)
+                avatarSize = CGSize(width: floor(avatarSize.width * scale), height: floor(avatarSize.height * scale))
+                imageSide = floor(imageSide * scale)
+                fontSize = floor(fontSize * scale)
+                let scaledBlockHeight = floor(codeBackgroundWidth * 1.1) + floor(avatarSize.height * 0.7)
+                codeBackgroundY = margin + floor((availableHeight - scaledBlockHeight) / 2.0) + floor(avatarSize.height * 0.7)
+            }
+        }
+        
         self.codeTextNode.attributedText = NSAttributedString(string: self.codeTextNode.attributedText?.string ?? "", font: Font.with(size: fontSize, design: .round, weight: .bold, traits: [.monospacedNumbers]), textColor: .black)
         
-        let codeBackgroundWidth = min(300.0, size.width - codeInset * 2.0)
         let codeBackgroundHeight = floor(codeBackgroundWidth * 1.1)
-        let codeBackgroundFrame = CGRect(x: floor((size.width - codeBackgroundWidth) / 2.0), y: topInset + floor((size.height - bottomInset - codeBackgroundHeight) / 2.0), width: codeBackgroundWidth, height: codeBackgroundHeight)
+        let codeBackgroundFrame = CGRect(x: self.sideInsets.left + floor((bandWidth - codeBackgroundWidth) / 2.0), y: codeBackgroundY, width: codeBackgroundWidth, height: codeBackgroundHeight)
         transition.updateFrame(node: self.codeBackgroundNode, frame: codeBackgroundFrame)
         transition.updateFrame(node: self.codeForegroundNode, frame: codeBackgroundFrame)
         transition.updateFrame(node: self.codeMaskNode, frame: CGRect(origin: CGPoint(), size: codeBackgroundFrame.size))
@@ -2035,7 +2179,8 @@ private class QrContentNode: ASDisplayNode, ContentNode {
         let codeCountdownSize = self.codeCountdownNode.updateLayout(size: CGSize(width: codeBackgroundFrame.width - floor(imageFrame.minX * 1.2), height: codeBackgroundFrame.height), animated: true)
         transition.updateFrame(node: self.codeCountdownNode, frame: CGRect(origin: CGPoint(x: floor((codeBackgroundFrame.width - codeCountdownSize.width) / 2.0), y: imageFrame.maxY + floor((codeBackgroundHeight - imageFrame.maxY - codeCountdownSize.height) / 2.0) - 5.0), size: codeCountdownSize))
         
-        transition.updateFrame(node: self.avatarNode, frame: CGRect(origin: CGPoint(x: floorToScreenPixels((size.width - avatarSize.width) / 2.0), y: codeBackgroundFrame.minY - floor(avatarSize.height * 0.7)), size: avatarSize))
+        // Over the card's centre, which is the band's beside iPhone Duo's side strip (the screen's elsewhere).
+        transition.updateFrame(node: self.avatarNode, frame: CGRect(origin: CGPoint(x: self.sideInsets.left + floorToScreenPixels((bandWidth - avatarSize.width) / 2.0), y: codeBackgroundFrame.minY - floor(avatarSize.height * 0.7)), size: avatarSize))
         
         if let qrCodeSize = self.qrCodeSize {
             let (_, cutoutFrame, _) = qrCodeCutout(size: qrCodeSize, dimensions: imageSize, scale: nil)
@@ -2062,13 +2207,14 @@ private class QrContentNode: ASDisplayNode, ContentNode {
 
 private class MessageContentNode: ASDisplayNode, ContentNode {
     private let context: AccountContext
-    private let messages: [Message]
+    private let messages: [EngineMessage]
     private let isStatic: Bool
     
     private var mediaFrame: CGRect?
     
     fileprivate let containerNode: ASDisplayNode
     fileprivate let wallpaperBackgroundNode: WallpaperBackgroundNode
+    var sideInsets: UIEdgeInsets = .zero
     
     private let backgroundNode: ASDisplayNode
     private let backgroundImageNode: ASImageNode
@@ -2113,7 +2259,7 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
         }
     }
     
-    init(context: AccountContext, messages: [Message], isStatic: Bool = false) {
+    init(context: AccountContext, messages: [EngineMessage], isStatic: Bool = false) {
         self.context = context
         self.messages = messages
         self.isStatic = isStatic
@@ -2304,9 +2450,14 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
         
         let inset: CGFloat = 24.0
         let contentInset: CGFloat = 16.0
-        
+
+        // The message is laid out in the band between the side safe insets (iPhone Duo's side strip, beside the
+        // status corner), as the QR code is; with equal insets this is the full width.
+        let bandMinX = self.sideInsets.left
+        let bandWidth = size.width - self.sideInsets.left - self.sideInsets.right
+
         let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
-        
+
         let messageTheme = theme.chat.message.incoming
         
         let title: String
@@ -2338,14 +2489,14 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
         var mediaFrame = CGRect()
         var mediaDuration: Int32 = 0
         if let message = self.messages.first {
-            let mediaFitSize = CGSize(width: size.width - inset * 2.0 - 5.0, height: size.width - inset * 2.0)
+            let mediaFitSize = CGSize(width: bandWidth - inset * 2.0 - 5.0, height: bandWidth - inset * 2.0)
             for media in message.media {
                 if let image = media as? TelegramMediaImage, let representation = largestRepresentationForPhoto(image) {
                     mediaSize = representation.dimensions.cgSize.aspectFitted(mediaFitSize)
                     mediaFrame = CGRect(origin: CGPoint(x: 3.0, y: 63.0), size: mediaSize)
                     
                     if !wasInitialized {
-                        self.imageNode.setSignal(chatMessagePhoto(postbox: self.context.account.postbox, userLocation: .peer(message.id.peerId), photoReference: .message(message: MessageReference(message), media: image), synchronousLoad: true, highQuality: true))
+                        self.imageNode.setSignal(chatMessagePhoto(postbox: self.context.account.postbox, userLocation: .peer(message.id.peerId), photoReference: .message(message: MessageReference(message._asMessage()), media: image), synchronousLoad: true, highQuality: true))
                         let imageLayout = self.imageNode.asyncLayout()
                         
                         let arguments = TransformImageArguments(corners: ImageCorners(radius: 0.0), imageSize: mediaSize, boundingSize: mediaSize, intrinsicInsets: UIEdgeInsets(), resizeMode: .blurBackground, emptyColor: .black, custom: nil)
@@ -2368,7 +2519,7 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
                                 videoSnapshotView.frame = mediaFrame
                             }
                         } else {
-                            let videoContent = NativeVideoContent(id: .message(message.stableId, video.fileId), userLocation: .peer(message.id.peerId), fileReference: .message(message: MessageReference(message), media: video), streamVideo: .conservative, loopVideo: true, enableSound: false, fetchAutomatically: false, onlyFullSizeThumbnail: self.isStatic, continuePlayingWithoutSoundOnLostAudioSession: true, placeholderColor: .clear, captureProtected: false, storeAfterDownload: nil)
+                            let videoContent = NativeVideoContent(id: .message(message.stableId, video.fileId), userLocation: .peer(message.id.peerId), fileReference: .message(message: MessageReference(message._asMessage()), media: video), streamVideo: .conservative, loopVideo: true, enableSound: false, fetchAutomatically: false, onlyFullSizeThumbnail: self.isStatic, continuePlayingWithoutSoundOnLostAudioSession: true, placeholderColor: .clear, captureProtected: false, storeAfterDownload: nil)
                             let videoNode = UniversalVideoNode(context: self.context, postbox: self.context.account.postbox, audioSession: self.context.sharedContext.mediaManager.audioSession, manager: self.context.sharedContext.mediaManager.universalVideoManager, decoration: GalleryVideoDecoration(), content: videoContent, priority: .overlay, autoplay: !self.isStatic)
                             
                             self.videoStatusDisposable.set((videoNode.status
@@ -2443,7 +2594,7 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
             
             let attributedText: NSAttributedString
             if let entities = entities {
-                attributedText = stringWithAppliedEntities(message.text, entities: entities, baseColor: messageTheme.primaryTextColor, linkColor: messageTheme.linkTextColor, baseFont: textFont, linkFont: textFont, boldFont: boldFont, italicFont: italicFont, boldItalicFont: boldItalicFont, fixedFont: fixedFont, blockQuoteFont: blockQuoteFont, underlineLinks: false, message: message)
+                attributedText = stringWithAppliedEntities(message.text, entities: entities, baseColor: messageTheme.primaryTextColor, linkColor: messageTheme.linkTextColor, baseFont: textFont, linkFont: textFont, boldFont: boldFont, italicFont: italicFont, boldItalicFont: boldItalicFont, fixedFont: fixedFont, blockQuoteFont: blockQuoteFont, underlineLinks: false, message: message._asMessage())
             } else if !message.text.isEmpty {
                 attributedText = NSAttributedString(string: message.text, font: textFont, textColor: messageTheme.primaryTextColor)
             } else {
@@ -2452,7 +2603,7 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
             
             self.textNode.attributedText = attributedText
         }
-        let textSize = self.textNode.updateLayout(CGSize(width: size.width - inset * 2.0 - contentInset * 2.0, height: size.height))
+        let textSize = self.textNode.updateLayout(CGSize(width: bandWidth - inset * 2.0 - contentInset * 2.0, height: size.height))
         let textFrame = CGRect(origin: CGPoint(x: contentInset, y: 55.0 + mediaSize.height + 4.0), size: textSize)
         self.textNode.frame = textFrame
         
@@ -2464,8 +2615,8 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
             contentHeight += textSize.height
         }
         
-        let backgroundSize = CGSize(width: size.width - inset * 2.0, height: contentHeight)
-        let backgroundFrame = CGRect(origin: CGPoint(x: inset, y: max(topInset, floorToScreenPixels((size.height - topInset - bottomInset - backgroundSize.height) / 2.0))), size: backgroundSize)
+        let backgroundSize = CGSize(width: bandWidth - inset * 2.0, height: contentHeight)
+        let backgroundFrame = CGRect(origin: CGPoint(x: bandMinX + inset, y: max(topInset, floorToScreenPixels((size.height - topInset - bottomInset - backgroundSize.height) / 2.0))), size: backgroundSize)
         self.backgroundNode.frame = backgroundFrame
         self.backgroundImageNode.frame = CGRect(x: -5.0, y: 0.0, width: backgroundSize.width + 5.0, height: backgroundSize.height)
         
@@ -2482,7 +2633,7 @@ private class MessageContentNode: ASDisplayNode, ContentNode {
         let linkSize = self.linkTextNode.updateLayout(size)
         
         let linkBackgroundSize = CGSize(width: linkSize.width + 49.0, height: 33.0)
-        let linkBackgroundFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((size.width - linkBackgroundSize.width) / 2.0), y: backgroundFrame.maxY + 10.0), size: linkBackgroundSize)
+        let linkBackgroundFrame = CGRect(origin: CGPoint(x: bandMinX + floorToScreenPixels((bandWidth - linkBackgroundSize.width) / 2.0), y: backgroundFrame.maxY + 10.0), size: linkBackgroundSize)
         self.linkBackgroundNode.frame = linkBackgroundFrame
         self.linkBackgroundDimNode.frame = CGRect(origin: CGPoint(), size: linkBackgroundSize)
         
@@ -2502,9 +2653,9 @@ private enum RenderVideoResult {
 }
 
 private func renderVideo(context: AccountContext, backgroundImage: UIImage, userLocation: MediaResourceUserLocation, media: TelegramMediaFile, videoFrame: CGRect, completion: @escaping (URL?) -> Void) {
-    let _ = (fetchMediaData(context: context, postbox: context.account.postbox, userLocation: userLocation, mediaReference: AnyMediaReference.standalone(media: media))
+    let _ = (fetchMediaData(context: context, userLocation: userLocation, mediaReference: AnyMediaReference.standalone(media: media))
     |> deliverOnMainQueue).startStandalone(next: { value, isImage in
-        guard case let .data(data) = value, data.complete else {
+        guard case let .data(data) = value, data.isComplete else {
             return
         }
         
@@ -2588,4 +2739,53 @@ private func renderVideo(context: AccountContext, backgroundImage: UIImage, user
             }
         }
     })
+}
+
+private final class ShareToInstagramActivity: UIActivity {
+    private let context: AccountContext
+    private var activityItems = [Any]()
+
+    init(context: AccountContext) {
+        self.context = context
+
+        super.init()
+    }
+
+    override var activityTitle: String? {
+        return self.context.sharedContext.currentPresentationData.with { $0 }.strings.Share_ShareToInstagramStories
+    }
+
+    override var activityImage: UIImage? {
+        return UIImage(bundleImageName: "Share/Instagram")
+    }
+
+    override var activityType: UIActivity.ActivityType? {
+        return UIActivity.ActivityType(rawValue: "org.telegram.Telegram.ShareToInstagram")
+    }
+
+    override class var activityCategory: UIActivity.Category {
+        return .action
+    }
+
+    override func canPerform(withActivityItems activityItems: [Any]) -> Bool {
+        return self.context.sharedContext.applicationBindings.canOpenUrl("instagram-stories://")
+    }
+
+    override func prepare(withActivityItems activityItems: [Any]) {
+        self.activityItems = activityItems
+    }
+
+    override func perform() {
+        if let url = self.activityItems.first as? URL, let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            let pasteboardItems: [[String: Any]]
+            if url.path.hasSuffix(".mp4") {
+                pasteboardItems = [["com.instagram.sharedSticker.backgroundVideo": data]]
+            } else {
+                pasteboardItems = [["com.instagram.sharedSticker.backgroundImage": data]]
+            }
+            UIPasteboard.general.setItems(pasteboardItems, options: [.expirationDate: Date().addingTimeInterval(5 * 60)])
+            self.context.sharedContext.applicationBindings.openUrl("instagram-stories://share")
+        }
+        self.activityDidFinish(true)
+    }
 }

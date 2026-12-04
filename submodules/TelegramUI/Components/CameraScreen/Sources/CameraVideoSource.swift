@@ -34,7 +34,7 @@ final class CameraVideoSource: VideoSource {
         let index = self.onUpdatedListeners.add(f)
         
         return ActionDisposable { [weak self] in
-            DispatchQueue.main.async {
+            Queue.mainQueue().async {
                 guard let self else {
                     return
                 }
@@ -130,6 +130,7 @@ final class LiveStreamMediaSource {
             cropRotation: 0.0,
             cropMirroring: false,
             cropOrientation: nil,
+            cropPerspective: .zero,
             gradientColors: nil,
             videoTrimRange: nil,
             videoBounce: false,
@@ -139,6 +140,7 @@ final class LiveStreamMediaSource {
             videoVolume: nil,
             additionalVideoPath: nil,
             additionalVideoIsDual: true,
+            additionalVideoMirroringChanges: [],
             additionalVideoPosition: nil,
             additionalVideoScale: 1.625,
             additionalVideoRotation: 0.0,
@@ -252,7 +254,7 @@ final class LiveStreamMediaSource {
         let index = self.onVideoUpdatedListeners.add(f)
         
         return ActionDisposable { [weak self] in
-            DispatchQueue.main.async {
+            Queue.mainQueue().async {
                 guard let self else {
                     return
                 }

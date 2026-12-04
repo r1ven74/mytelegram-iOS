@@ -3,6 +3,8 @@ import UIKit
 import Display
 import UIKitRuntimeUtils
 
+private var transientBlurFilterKey: UInt8 = 0
+
 #if targetEnvironment(simulator)
 @_silgen_name("UIAnimationDragCoefficient") func UIAnimationDragCoefficient() -> Float
 #endif
@@ -67,6 +69,8 @@ private extension ComponentTransition.Animation.Curve {
         switch self {
         case .easeInOut:
             return CAMediaTimingFunction(name: .easeInEaseOut)
+        case .easeIn:
+            return CAMediaTimingFunction(name: .easeIn)
         case .linear:
             return CAMediaTimingFunction(name: .linear)
         case let .custom(a, b, c, d):
@@ -82,6 +86,8 @@ private extension ComponentTransition.Animation.Curve {
             return [.curveLinear]
         case .easeInOut:
             return [.curveEaseInOut]
+        case .easeIn:
+            return [.curveEaseIn]
         case .spring:
             return UIView.AnimationOptions(rawValue: 7 << 16)
         case .custom:
@@ -141,6 +147,7 @@ public struct ComponentTransition {
     public enum Animation {
         public enum Curve {
             case easeInOut
+            case easeIn
             case spring
             case linear
             case custom(Float, Float, Float, Float)
@@ -150,6 +157,8 @@ public struct ComponentTransition {
                 switch self {
                 case .easeInOut:
                     return listViewAnimationCurveEaseInOut(offset)
+                case .easeIn:
+                    return listViewAnimationCurveEaseIn(offset)
                 case .spring:
                     return listViewAnimationCurveSystem(offset)
                 case .linear:
@@ -1014,6 +1023,53 @@ public struct ComponentTransition {
         }
     }
     
+    /// Per-corner radii — see `CornerRadii` and `CALayer.setCornerRadii`. Silently no-ops where the
+    /// underlying property is unavailable; check `CALayer.cornerRadiiSupported` if you need a
+    /// guaranteed clip and must fall back to a mask.
+    ///
+    public func setCornerRadii(layer: CALayer, cornerRadii radii: CornerRadii, completion: ((Bool) -> Void)? = nil) {
+        guard CALayer.cornerRadiiSupported else {
+            completion?(true)
+            return
+        }
+        let keyPath = layer.cornerRadiiKeyPath
+        if layer.cornerRadii == radii, layer.animation(forKey: keyPath) == nil {
+            completion?(true)
+            return
+        }
+        switch self.animation {
+        case .none:
+            layer.removeAnimation(forKey: keyPath)
+            layer.setCornerRadii(radii)
+            completion?(true)
+        case let .curve(duration, curve):
+            // Resume from the presented value when interrupting an in-flight animation, matching
+            // `setCornerRadius`.
+            let fromRadii: CornerRadii?
+            if layer.animation(forKey: keyPath) != nil, let presentationRadii = layer.presentation()?.cornerRadii {
+                fromRadii = presentationRadii
+            } else {
+                fromRadii = layer.cornerRadii
+            }
+            layer.setCornerRadii(radii)
+            guard let fromRadii else {
+                completion?(true)
+                return
+            }
+            layer.animate(
+                from: fromRadii.boxedValue,
+                to: radii.boxedValue,
+                keyPath: keyPath,
+                duration: duration,
+                delay: 0.0,
+                curve: curve,
+                removeOnCompletion: true,
+                additive: false,
+                completion: completion
+            )
+        }
+    }
+
     public func setCornerRadius(layer: CALayer, cornerRadius: CGFloat, completion: ((Bool) -> Void)? = nil) {
         if layer.cornerRadius == cornerRadius {
             completion?(true)
@@ -1262,10 +1318,17 @@ public struct ComponentTransition {
         
         switch self.animation {
         case .none:
+            // An animation still running would end on its old target and then jump (removed first: inside an animation
+            // block, the assignment's own animation stays).
+            layer.removeAnimation(forKey: "backgroundColor")
             layer.backgroundColor = color.cgColor
             completion?(true)
         case let .curve(duration, curve):
-            let previousColor: CGColor = layer.backgroundColor ?? UIColor.clear.cgColor
+            // Reversed mid-way, it goes on from the colour shown, not from the old target.
+            var previousColor: CGColor = layer.backgroundColor ?? UIColor.clear.cgColor
+            if layer.animation(forKey: "backgroundColor") != nil, let shown = layer.presentation()?.backgroundColor {
+                previousColor = shown
+            }
             layer.backgroundColor = color.cgColor
             
             layer.animate(
@@ -1280,6 +1343,14 @@ public struct ComponentTransition {
                 completion: completion
             )
         }
+    }
+    
+    /// The tint a running tint animation shows now; nil when none runs.
+    private static func shownTintColor(layer: CALayer) -> CGColor? {
+        guard layer.animation(forKey: "contentsMultiplyColor") != nil else {
+            return nil
+        }
+        return layer.presentation()?.layerTintColor
     }
     
     public func setTintColor(view: UIView, color: UIColor, completion: ((Bool) -> Void)? = nil) {
@@ -1318,10 +1389,13 @@ public struct ComponentTransition {
         
         switch self.animation {
         case .none:
+            // A tint animation still running would end on its old target and then jump.
+            layer.removeAnimation(forKey: "contentsMultiplyColor")
             layer.layerTintColor = color.cgColor
             completion?(true)
         case let .curve(duration, curve):
-            let previousColor: CGColor = layer.layerTintColor ?? UIColor.clear.cgColor
+            // Reversed mid-way, it goes on from the colour shown, not from the old target.
+            let previousColor: CGColor = ComponentTransition.shownTintColor(layer: layer) ?? layer.layerTintColor ?? UIColor.clear.cgColor
             layer.layerTintColor = color.cgColor
             
             layer.animate(
@@ -1438,14 +1512,38 @@ public struct ComponentTransition {
             blurFilter.setValue(toRadius as NSNumber, forKey: "inputRadius")
             layer.filters = [blurFilter]
             layer.animate(from: fromRadius as NSNumber, to: toRadius as NSNumber, keyPath: "filters.gaussianBlur.inputRadius", timingFunction: CAMediaTimingFunctionName.easeOut.rawValue, duration: duration, delay: delay, removeOnCompletion: removeOnCompletion, completion: { [weak layer] flag in
-                if let layer {
-                    if toRadius <= 0.0 {
-                        layer.filters = nil
+                if let layer, toRadius <= 0.0 {
+                    // A newer transition may already have installed its own blur.
+                    if let filters = layer.filters, filters.contains(where: { ($0 as? NSObject) === blurFilter }) {
+                        let remainingFilters = filters.filter { ($0 as? NSObject) !== blurFilter }
+                        layer.filters = remainingFilters.isEmpty ? nil : remainingFilters
                     }
                 }
                 
                 completion?(flag)
             })
+        }
+    }
+    
+    public static func animateTransientBlur(layer: CALayer, fromRadius: CGFloat, toRadius: CGFloat, duration: Double, delay: Double = 0.0) {
+        let ownFilter = objc_getAssociatedObject(layer, &transientBlurFilterKey) as? NSObject
+        let previousFilters = (layer.filters ?? []).filter { ($0 as? NSObject) !== ownFilter }
+        ComponentTransition.easeInOut(duration: duration).animateBlur(layer: layer, fromRadius: fromRadius, toRadius: toRadius, delay: delay)
+        guard let installed = layer.filters?.first as? NSObject else {
+            return
+        }
+        objc_setAssociatedObject(layer, &transientBlurFilterKey, installed, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        if !previousFilters.isEmpty {
+            layer.filters = [installed] + previousFilters
+        }
+        let factor = UIView.animationDurationFactor()
+        DispatchQueue.main.asyncAfter(deadline: .now() + (delay + duration) * (factor > 0.0 ? factor : 1.0)) { [weak layer] in
+            guard let layer, (objc_getAssociatedObject(layer, &transientBlurFilterKey) as? NSObject) === installed else {
+                return
+            }
+            objc_setAssociatedObject(layer, &transientBlurFilterKey, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            let remaining = (layer.filters ?? []).filter { ($0 as? NSObject) !== installed }
+            layer.filters = remaining.isEmpty ? nil : remaining
         }
     }
     

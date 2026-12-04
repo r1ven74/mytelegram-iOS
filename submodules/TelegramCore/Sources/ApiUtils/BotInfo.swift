@@ -1,6 +1,6 @@
 import Foundation
 import Postbox
-import TelegramApi
+internal import TelegramApi
 
 extension BotMenuButton {
     init(apiBotMenuButton: Api.BotMenuButton) {
@@ -35,10 +35,17 @@ extension BotVerifierSettings {
         switch apiBotVerifierSettings {
         case let .botVerifierSettings(botVerifierSettingsData):
             let (flags, iconFileId, companyName, customDescription) = (botVerifierSettingsData.flags, botVerifierSettingsData.icon, botVerifierSettingsData.company, botVerifierSettingsData.customDescription)
+            var text: String?
+            var entities: [MessageTextEntity]?
+            if case let .textWithEntities(textWithEntitiesData) = customDescription {
+                text = textWithEntitiesData.text
+                entities = messageTextEntitiesFromApiEntities(textWithEntitiesData.entities)
+            }
             self.init(
                 iconFileId: iconFileId,
                 companyName: companyName,
-                customDescription: customDescription,
+                customDescription: text,
+                customDescriptionEntities: entities,
                 canModifyDescription: (flags & (1 << 1)) != 0
             )
         }
@@ -57,8 +64,8 @@ extension BotInfo {
                     commands = apiCommands.map { command in
                         switch command {
                             case let .botCommand(botCommandData):
-                                let (command, description) = (botCommandData.command, botCommandData.description)
-                                return BotCommand(text: command, description: description)
+                                let (flags, command, description) = (botCommandData.flags, botCommandData.command, botCommandData.description)
+                                return BotCommand(text: command, description: description, isEphemeral: (flags & (1 << 0)) != 0)
                         }
                     }
                 }

@@ -4,7 +4,6 @@ import Display
 import ComponentFlow
 import AccountContext
 import TelegramCore
-import Postbox
 import AsyncDisplayKit
 import PhotoResources
 import SwiftSignalKit
@@ -32,7 +31,7 @@ final class StoryItemContentComponent: Component {
     let peer: EnginePeer
     let item: EngineStoryItem
     let availableReactions: StoryAvailableReactions?
-    let entityFiles: [MediaId: TelegramMediaFile]
+    let entityFiles: [EngineMedia.Id: TelegramMediaFile]
     let audioMode: StoryContentItem.AudioMode
     let baseRate: Double
     let isVideoBuffering: Bool
@@ -44,7 +43,7 @@ final class StoryItemContentComponent: Component {
     let activateReaction: (UIView, MessageReaction.Reaction) -> Void
     let controller: () -> ViewController?
     
-    init(context: AccountContext, strings: PresentationStrings, peer: EnginePeer, item: EngineStoryItem, availableReactions: StoryAvailableReactions?, entityFiles: [MediaId: TelegramMediaFile], audioMode: StoryContentItem.AudioMode, baseRate: Double, isVideoBuffering: Bool, isCurrent: Bool, isUIHidden: Bool, preferHighQuality: Bool, isEmbeddedInCamera: Bool, canManageLiveChatMessagesFromPeers: Set<EnginePeer.Id>, activateReaction: @escaping (UIView, MessageReaction.Reaction) -> Void, controller: @escaping () -> ViewController?) {
+    init(context: AccountContext, strings: PresentationStrings, peer: EnginePeer, item: EngineStoryItem, availableReactions: StoryAvailableReactions?, entityFiles: [EngineMedia.Id: TelegramMediaFile], audioMode: StoryContentItem.AudioMode, baseRate: Double, isVideoBuffering: Bool, isCurrent: Bool, isUIHidden: Bool, preferHighQuality: Bool, isEmbeddedInCamera: Bool, canManageLiveChatMessagesFromPeers: Set<EnginePeer.Id>, activateReaction: @escaping (UIView, MessageReaction.Reaction) -> Void, controller: @escaping () -> ViewController?) {
 		self.context = context
         self.strings = strings
         self.peer = peer
@@ -335,7 +334,7 @@ final class StoryItemContentComponent: Component {
                 return
             }
             
-            if case let .file(file) = currentMessageMedia, let peerReference = PeerReference(component.peer._asPeer()) {
+            if case let .file(file) = currentMessageMedia, let peerReference = PeerReference(component.peer) {
                 if self.videoNode == nil {
                     let videoNode = UniversalVideoNode(
                         context: component.context,
@@ -478,7 +477,8 @@ final class StoryItemContentComponent: Component {
                         isConference: false,
                         beginWithVideo: false,
                         sharedAudioContext: nil,
-                        unmuteByDefault: false
+                        unmuteByDefault: false,
+                        isRtmpStream: liveStream.kind == .rtmp
                     )
                     self.mediaStreamCall = mediaStreamCall
                     
@@ -604,7 +604,7 @@ final class StoryItemContentComponent: Component {
                                 if !self.markedAsSeen {
                                     self.markedAsSeen = true
                                     if let component = self.component {
-                                        self.environment?.markAsSeen(StoryId(peerId: component.peer.id, id: component.item.id))
+                                        self.environment?.markAsSeen(EngineStoryId(peerId: component.peer.id, id: component.item.id))
                                     }
                                 }
                                 
@@ -729,7 +729,7 @@ final class StoryItemContentComponent: Component {
                     if !self.markedAsSeen {
                         self.markedAsSeen = true
                         if let component = self.component {
-                            self.environment?.markAsSeen(StoryId(peerId: component.peer.id, id: component.item.id))
+                            self.environment?.markAsSeen(EngineStoryId(peerId: component.peer.id, id: component.item.id))
                         }
                     }
                     
@@ -843,7 +843,7 @@ final class StoryItemContentComponent: Component {
             
             let startTime = CFAbsoluteTimeGetCurrent()
             
-            let peerReference = PeerReference(component.peer._asPeer())
+            let peerReference = PeerReference(component.peer)
             
             let selectedMedia: EngineMedia
             var messageMedia: EngineMedia?
@@ -931,11 +931,10 @@ final class StoryItemContentComponent: Component {
                 case let .file(file):
                     self.priorityDisposable = component.context.engine.resources.pushPriorityDownload(resourceId: file.resource.id.stringRepresentation)
                     
-                    fetchSignal = fetchedMediaResource(
-                        mediaBox: component.context.account.postbox.mediaBox,
+                    fetchSignal = component.context.engine.resources.fetch(
+                        reference: FileMediaReference.story(peer: peerReference, id: component.item.id, media: file).resourceReference(file.resource),
                         userLocation: .other,
-                        userContentType: .story,
-                        reference: FileMediaReference.story(peer: peerReference, id: component.item.id, media: file).resourceReference(file.resource)
+                        userContentType: .story
                     )
                     |> ignoreValues
                     |> `catch` { _ -> Signal<Never, NoError> in
@@ -1338,9 +1337,10 @@ final class StoryItemContentComponent: Component {
                     transition: unsuportedTransition,
                     component: AnyComponent(ButtonComponent(
                         background: ButtonComponent.Background(
+                            style: .glass,
                             color: environment.theme.list.itemCheckColors.fillColor,
                             foreground: environment.theme.list.itemCheckColors.foregroundColor,
-                            pressedColor: environment.theme.list.itemCheckColors.fillColor.withMultipliedAlpha(0.7)
+                            pressedColor: environment.theme.list.itemCheckColors.fillColor.withMultipliedAlpha(0.9)
                         ),
                         content: AnyComponentWithIdentity(id: AnyHashable(""), component: AnyComponent(Text(text: component.strings.Story_UnsupportedAction, font: Font.semibold(17.0), color: environment.theme.list.itemCheckColors.foregroundColor
                         ))),
@@ -1354,7 +1354,7 @@ final class StoryItemContentComponent: Component {
                         }
                     )),
                     environment: {},
-                    containerSize: CGSize(width: 240.0, height: 50.0)
+                    containerSize: CGSize(width: 240.0, height: 52.0)
                 )
                 
                 let spacing: CGFloat = 24.0

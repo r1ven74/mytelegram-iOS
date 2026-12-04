@@ -1,6 +1,6 @@
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 import MtProtoKit
 import Foundation
 
@@ -2957,7 +2957,7 @@ func _internal_groupCallDisplayAsAvailablePeers(accountPeerId: PeerId, network: 
                         }
                     }
                     
-                    return peers.map { FoundPeer(peer: $0, subscribers: subscribers[$0.id]) }
+                    return peers.map { FoundPeer(peer: EnginePeer($0), subscribers: subscribers[$0.id]) }
                 }
             }
         }
@@ -3011,7 +3011,7 @@ func _internal_cachedGroupCallDisplayAsAvailablePeers(account: Account, peerId: 
                     if let cachedData = transaction.getPeerCachedData(peerId: peerId) as? CachedChannelData {
                         subscribers = cachedData.participantsSummary.memberCount
                     }
-                    peers.append(FoundPeer(peer: peer, subscribers: subscribers))
+                    peers.append(FoundPeer(peer: EnginePeer(peer), subscribers: subscribers))
                 }
             }
             return (peers, cached.timestamp)
@@ -3117,6 +3117,24 @@ public struct GetAudioBroadcastPartResult {
     }
 }
 
+// `-debugNetworkProfile` (debug builds) shapes broadcast part loads too: they use their stream DC's `Download` directly,
+// which `MultiplexedRequestManager`'s shaping never sees.
+func debugShapedBroadcastResponse<T, E>(_ signal: Signal<T, E>, responseBytes: @escaping (T) -> Int) -> Signal<T, E> {
+#if DEBUG
+    if let shaper = DebugNetworkShaper.shared {
+        return shaper.shapedResponse(signal, responseBytes: responseBytes)
+    }
+#endif
+    return signal
+}
+
+private func broadcastPartBytes(_ result: Api.upload.File) -> Int {
+    if case let .file(fileData) = result {
+        return Int(fileData.bytes.size)
+    }
+    return 0
+}
+
 func _internal_getAudioBroadcastPart(dataSource: AudioBroadcastDataSource, callId: Int64, accessHash: Int64, timestampIdMilliseconds: Int64, durationMilliseconds: Int64) -> Signal<GetAudioBroadcastPartResult, NoError> {
     let scale: Int32
     switch durationMilliseconds {
@@ -3128,7 +3146,9 @@ func _internal_getAudioBroadcastPart(dataSource: AudioBroadcastDataSource, callI
         return .single(GetAudioBroadcastPartResult(status: .notReady, responseTimestamp: Double(timestampIdMilliseconds) / 1000.0))
     }
     
-    return dataSource.download.requestWithAdditionalData(Api.functions.upload.getFile(flags: 0, location: .inputGroupCallStream(.init(flags: 0, call: .inputGroupCall(.init(id: callId, accessHash: accessHash)), timeMs: timestampIdMilliseconds, scale: scale, videoChannel: nil, videoQuality: nil)), offset: 0, limit: 128 * 1024), automaticFloodWait: false, failOnServerErrors: true)
+    return debugShapedBroadcastResponse(dataSource.download.requestWithAdditionalData(Api.functions.upload.getFile(flags: 0, location: .inputGroupCallStream(.init(flags: 0, call: .inputGroupCall(.init(id: callId, accessHash: accessHash)), timeMs: timestampIdMilliseconds, scale: scale, videoChannel: nil, videoQuality: nil)), offset: 0, limit: 128 * 1024), automaticFloodWait: false, failOnServerErrors: true), responseBytes: { result, _ in
+        return broadcastPartBytes(result)
+    })
     |> map { result, responseTimestamp -> GetAudioBroadcastPartResult in
         switch result {
         case let .file(fileData):
@@ -3182,7 +3202,9 @@ func _internal_getVideoBroadcastPart(dataSource: AudioBroadcastDataSource, callI
         return .single(GetAudioBroadcastPartResult(status: .notReady, responseTimestamp: Double(timestampIdMilliseconds) / 1000.0))
     }
 
-    return dataSource.download.requestWithAdditionalData(Api.functions.upload.getFile(flags: 0, location: .inputGroupCallStream(.init(flags: 1 << 0, call: .inputGroupCall(.init(id: callId, accessHash: accessHash)), timeMs: timestampIdMilliseconds, scale: scale, videoChannel: channelId, videoQuality: quality)), offset: 0, limit: 512 * 1024), automaticFloodWait: false, failOnServerErrors: true)
+    return debugShapedBroadcastResponse(dataSource.download.requestWithAdditionalData(Api.functions.upload.getFile(flags: 0, location: .inputGroupCallStream(.init(flags: 1 << 0, call: .inputGroupCall(.init(id: callId, accessHash: accessHash)), timeMs: timestampIdMilliseconds, scale: scale, videoChannel: channelId, videoQuality: quality)), offset: 0, limit: 512 * 1024), automaticFloodWait: false, failOnServerErrors: true), responseBytes: { result, _ in
+        return broadcastPartBytes(result)
+    })
     |> map { result, responseTimestamp -> GetAudioBroadcastPartResult in
         switch result {
         case let .file(fileData):
@@ -3415,10 +3437,6 @@ func _internal_revokeConferenceInviteLink(account: Account, reference: InternalG
     }
 }
 
-public enum ConfirmAddConferenceParticipantError {
-    case generic
-}
-
 func _internal_pollConferenceCallBlockchain(network: Network, reference: InternalGroupCallReference, subChainId: Int, offset: Int, limit: Int) -> Signal<(blocks: [Data], nextOffset: Int)?, NoError> {
     return network.request(Api.functions.phone.getGroupCallChainBlocks(call: reference.apiInputGroupCall, subChainId: Int32(subChainId), offset: Int32(offset), limit: Int32(limit)))
     |> map(Optional.init)
@@ -3589,6 +3607,8 @@ private func serializeGroupCallMessage(randomId: Int64, text: String, entities: 
                 entityDict["_"] = "messageEntityUnderline"
             case .BankCard:
                 entityDict["_"] = "messageEntityBankCard"
+            case .TonAddress:
+                entityDict["_"] = "messageEntityTonAddress"
             case .Spoiler:
                 entityDict["_"] = "messageEntitySpoiler"
             case let .CustomEmoji(_, fileId):
@@ -3719,6 +3739,8 @@ private func deserializeGroupCallMessage(data: Data) -> (randomId: Int64, text: 
                 messageEntityType = .Underline
             case "messageEntityBankCard":
                 messageEntityType = .BankCard
+            case "messageEntityTonAddress":
+                messageEntityType = .TonAddress
             case "messageEntitySpoiler":
                 messageEntityType = .Spoiler
             case "messageEntityCustomEmoji":
@@ -4126,7 +4148,10 @@ public final class GroupCallMessagesContext {
             self.pollTopStarsDisposable?.dispose()
             self.pollTopStarsDisposable = ((self.account.network.request(Api.functions.phone.getGroupCallStars(call: self.reference.apiInputGroupCall))
             |> map(Optional.init)
-            |> `catch` { _ -> Signal<Api.phone.GroupCallStars?, NoError> in
+            |> `catch` { error -> Signal<Api.phone.GroupCallStars?, NoError> in
+                if error.errorDescription == "GROUPCALL_INVALID" {
+                    return .never()
+                }
                 return .single(nil)
             }
             |> then(Signal<Api.phone.GroupCallStars?, NoError>.complete() |> delay(30.0, queue: self.queue))) |> restart

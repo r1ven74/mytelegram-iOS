@@ -3,12 +3,13 @@ import UIKit
 import Display
 import AccountContext
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import AsyncDisplayKit
 import TelegramStringFormatting
 import UndoUI
 import ContextUI
+import PeerInfoData
+import PeerInfoPanes
 
 extension PeerInfoScreenNode {
     func openMemberContextMenu(member: PeerInfoMember, node: ASDisplayNode, gesture: ContextGesture?) {
@@ -25,14 +26,16 @@ extension PeerInfoScreenNode {
                     guard let self, let navigationController = self.controller?.navigationController as? NavigationController else {
                         return
                     }
-                    self.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: self.context, chatLocation: .peer(EnginePeer(member.peer))))
+                    self.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: self.context, chatLocation: .peer(member.peer)))
                 }
             })))
         }
         
         if actions.contains(.editRank) {
             let actionTitle: String
-            if case .admin = member.role {
+            if case .creator = member.role {
+                actionTitle = self.presentationData.strings.GroupInfo_ActionEditAdminRank
+            } else if case .admin = member.role {
                 actionTitle = self.presentationData.strings.GroupInfo_ActionEditAdminRank
             } else {
                 if let rank = member.rank, !rank.isEmpty {
@@ -51,7 +54,7 @@ extension PeerInfoScreenNode {
             })))
         }
         
-        if actions.contains(.promote) && enclosingPeer is TelegramChannel {
+        if actions.contains(.promote), case .channel = enclosingPeer {
             var actionTitle: String = self.presentationData.strings.GroupInfo_ActionPromote
             if case .admin = member.role {
                 actionTitle = self.presentationData.strings.GroupInfo_ActionEditAdmin
@@ -67,7 +70,7 @@ extension PeerInfoScreenNode {
         }
         
         if actions.contains(.restrict) {
-            if enclosingPeer is TelegramChannel {
+            if case .channel = enclosingPeer {
                 items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.GroupInfo_ActionRestrict, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Restrict"), color: theme.contextMenu.primaryColor) }, action: { [weak self] c, _ in
                     c?.dismiss {
                         guard let self else {

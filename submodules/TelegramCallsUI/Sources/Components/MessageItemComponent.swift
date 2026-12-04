@@ -3,7 +3,6 @@ import Display
 import UIKit
 import ComponentFlow
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import AvatarNode
 import GlassBackgroundComponent
@@ -89,7 +88,7 @@ final class MessageItemComponent: Component {
         weak var standaloneReactionAnimation: StandaloneReactionAnimation?
         
         private var cachedEntities: [MessageTextEntity]?
-        private var entityFiles: [MediaId: TelegramMediaFile] = [:]
+        private var entityFiles: [EngineMedia.Id: TelegramMediaFile] = [:]
         
         private var component: MessageItemComponent?
         
@@ -449,7 +448,11 @@ final class MessageItemComponent: Component {
                 }
                 
                 if let reactionItem {
-                    Queue.mainQueue().justDispatch {
+                    Queue.mainQueue().justDispatch { [weak self] in
+                        guard let self else {
+                            return
+                        }
+
                         guard let listView = self.superview else {
                             return
                         }

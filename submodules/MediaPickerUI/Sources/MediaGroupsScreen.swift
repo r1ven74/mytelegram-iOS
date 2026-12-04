@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import Display
 import AsyncDisplayKit
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import AccountContext
@@ -392,9 +391,9 @@ public final class MediaGroupsScreen: ViewController, AttachmentContainable {
                 } else {
                     transition = .immediate
                 }
-                self.controller?.navigationBar?.updateBackgroundAlpha(min(2.0, value) / 2.0, transition: transition)
+                self.controller?.navigationBar?.setBackdropAlpha(min(2.0, value) / 2.0, transition: transition)
             case .unknown, .none:
-                self.controller?.navigationBar?.updateBackgroundAlpha(1.0, transition: .immediate)
+                self.controller?.navigationBar?.setBackdropAlpha(1.0, transition: .immediate)
             }
         }
     }
@@ -471,7 +470,7 @@ public final class MediaGroupsScreen: ViewController, AttachmentContainable {
             self.updateNavigationStack { current in
                 var mediaPickerContext: AttachmentMediaPickerContext?
                 if let first = current.first as? MediaPickerScreenImpl {
-                    mediaPickerContext = first.webSearchController?.mediaPickerContext ?? first.mediaPickerContext
+                    mediaPickerContext = first.mediaPickerContext
                 }
                 return (current.filter { $0 !== self }, mediaPickerContext)
             }

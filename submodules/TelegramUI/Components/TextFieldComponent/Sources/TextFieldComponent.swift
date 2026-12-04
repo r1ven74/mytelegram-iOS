@@ -10,12 +10,13 @@ import EmojiTextAttachmentView
 import AccountContext
 import TextFormat
 import Pasteboard
-import MobileCoreServices
+import UniformTypeIdentifiers
 import ImageTransparency
 import ChatInputTextNode
 import TextInputMenu
 import ObjCRuntimeUtils
 import MultilineTextComponent
+import Speak
 
 public final class EmptyInputView: UIView, UIInputViewAudioFeedback {
     public var enableInputClicksWhenVisible: Bool {
@@ -172,6 +173,10 @@ public final class TextFieldComponent: Component {
     public let present: (ViewController) -> Void
     public let paste: (PasteData) -> Void
     public let returnKeyAction: (() -> Void)?
+    /// For a field whose Return types a new line: what a hardware ⌘Return does (ignored while `returnKeyAction` is set).
+    /// Setting it also makes a plain hardware Return type a new line, which the text view's Return key command would
+    /// otherwise swallow.
+    public let commandReturnKeyAction: (() -> Void)?
     public let backspaceKeyAction: (() -> Void)?
     
     public init(
@@ -205,6 +210,7 @@ public final class TextFieldComponent: Component {
         present: @escaping (ViewController) -> Void,
         paste: @escaping (PasteData) -> Void,
         returnKeyAction: (() -> Void)? = nil,
+        commandReturnKeyAction: (() -> Void)? = nil,
         backspaceKeyAction: (() -> Void)? = nil
     ) {
         self.context = context
@@ -235,6 +241,7 @@ public final class TextFieldComponent: Component {
         self.present = present
         self.paste = paste
         self.returnKeyAction = returnKeyAction
+        self.commandReturnKeyAction = commandReturnKeyAction
         self.backspaceKeyAction = backspaceKeyAction
         self.autocapitalizationType = autocapitalizationType
         self.autocorrectionType = autocorrectionType
@@ -308,6 +315,9 @@ public final class TextFieldComponent: Component {
             return false
         }
         if lhs.returnKeyType != rhs.returnKeyType {
+            return false
+        }
+        if (lhs.commandReturnKeyAction == nil) != (rhs.commandReturnKeyAction == nil) {
             return false
         }
         if lhs.keyboardType != rhs.keyboardType {
@@ -512,7 +522,7 @@ public final class TextFieldComponent: Component {
             let pasteboard = UIPasteboard.general
                         
             var attributedString: NSAttributedString?
-            if let data = pasteboard.data(forPasteboardType: kUTTypeRTF as String) {
+            if let data = pasteboard.data(forPasteboardType: UTType.rtf.identifier) {
                 attributedString = chatInputStateStringFromRTF(data, type: NSAttributedString.DocumentType.rtf)
             } else if let data = pasteboard.data(forPasteboardType: "com.apple.flat-rtfd") {
                 attributedString = chatInputStateStringFromRTF(data, type: NSAttributedString.DocumentType.rtfd)
@@ -560,15 +570,15 @@ public final class TextFieldComponent: Component {
                         images.append(image)
                         isPNG = true
                         isMemoji = true
-                    } else if let image = item[kUTTypePNG as String] as? UIImage {
+                    } else if let image = item[UTType.png.identifier] as? UIImage {
                         images.append(image)
                         isPNG = true
                     } else if let image = item["com.apple.uikit.image"] as? UIImage {
                         images.append(image)
                         isPNG = true
-                    } else if let image = item[kUTTypeJPEG as String] as? UIImage {
+                    } else if let image = item[UTType.jpeg.identifier] as? UIImage {
                         images.append(image)
-                    } else if let image = item[kUTTypeGIF as String] as? UIImage {
+                    } else if let image = item[UTType.gif.identifier] as? UIImage {
                         images.append(image)
                     }
                 }
@@ -580,13 +590,14 @@ public final class TextFieldComponent: Component {
                     }
                     let aspectRatio = min(image.size.width, image.size.height) / maxSide
                     if isMemoji || (imageHasTransparency(image) && aspectRatio > 0.2) {
-                        component.paste(.sticker(image: image, isMemoji: isMemoji))
+                        component.paste(.sticker(image: image.fixedOrientation(), isMemoji: isMemoji))
                         return false
                     }
                 }
                 
                 if !images.isEmpty {
-                    component.paste(.images(images))
+                    // Upright pixels for the media editor, which reads `cgImage` (bugs.telegram.org c/67904).
+                    component.paste(.images(images.map { $0.fixedOrientation() }))
                     return false
                 }
             }
@@ -627,6 +638,14 @@ public final class TextFieldComponent: Component {
             }
             if let returnKeyAction = component.returnKeyAction {
                 returnKeyAction()
+                return false
+            }
+            if let commandReturnKeyAction = component.commandReturnKeyAction {
+                if modifierFlags.contains(.command) {
+                    commandReturnKeyAction()
+                } else {
+                    self.textView.insertText("\n")
+                }
                 return false
             }
             return true
@@ -894,6 +913,34 @@ public final class TextFieldComponent: Component {
             return true
         }
         
+        private var currentSpeechHolder: SpeechSynthesizerHolder?
+        /// VoiceOver label of the text view for a host that draws its own placeholder (the component's own
+        /// placeholder, when set, labels the field itself).
+        public func setAccessibilityFieldLabel(_ label: String?) {
+            if self.textView.accessibilityLabel != label {
+                self.textView.accessibilityLabel = label
+            }
+        }
+        
+        @objc public func _accessibilitySpeak(_ sender: Any) {
+            let selectionRange = self.inputState.selectionRange
+            let text = self.inputState.inputText.attributedSubstring(from: NSRange(location: selectionRange.startIndex, length: selectionRange.count))
+            if let speechHolder = speakText(text: text.string) {
+                speechHolder.completion = { [weak self, weak speechHolder] in
+                    if let strongSelf = self, strongSelf.currentSpeechHolder == speechHolder {
+                        strongSelf.currentSpeechHolder = nil
+                    }
+                }
+                self.currentSpeechHolder = speechHolder
+            }
+            if #available(iOS 13.0, *) {
+                UIMenuController.shared.hideMenu()
+            } else {
+                UIMenuController.shared.isMenuVisible = false
+                UIMenuController.shared.update()
+            }
+        }
+        
         public func chatInputTextNodeTargetForAction(action: Selector) -> ChatInputTextNode.TargetForAction? {
             if action == makeSelectorFromString("_accessibilitySpeak:") {
                 if case .format = self.inputMenu.state {
@@ -1035,7 +1082,7 @@ public final class TextFieldComponent: Component {
             
             let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: component.theme)
             let updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>) = (presentationData, .single(presentationData))
-            let controller = component.context.sharedContext.makeLinkEditController(context: component.context, updatedPresentationData: updatedPresentationData, text: text.string, link: link, apply: { [weak self] link in
+            let controller = component.context.sharedContext.makeLinkEditController(context: component.context, updatedPresentationData: updatedPresentationData, text: text.string, link: link, apply: { [weak self] link, _ in
                 if let self {
                     if let link {
                         if !link.isEmpty {
@@ -1604,7 +1651,13 @@ public final class TextFieldComponent: Component {
                 if let placeholderView = placeholder.view {
                     if placeholderView.superview == nil {
                         placeholderView.isUserInteractionEnabled = false
+                        // VoiceOver: the field is labelled by its placeholder; the placeholder text is not read again.
+                        placeholderView.isAccessibilityElement = false
+                        placeholderView.accessibilityElementsHidden = true
                         self.textView.insertSubview(placeholderView, at: 0)
+                    }
+                    if self.textView.accessibilityLabel != placeholderValue.string {
+                        self.textView.accessibilityLabel = placeholderValue.string
                     }
                     placeholderTransition.setPosition(view: placeholderView, position: placeholderFrame.center)
                     placeholderView.bounds = CGRect(origin: CGPoint(), size: placeholderFrame.size)

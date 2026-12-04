@@ -24,12 +24,14 @@ private final class TextNodeStrikethrough {
     let frame: CGRect
     let color: UIColor?
     let style: Style
+    let isSpoiler: Bool
     
-    init(range: NSRange, frame: CGRect, color: UIColor?, style: Style) {
+    init(range: NSRange, frame: CGRect, color: UIColor?, style: Style, isSpoiler: Bool = false) {
         self.range = range
         self.frame = frame
         self.color = color
         self.style = style
+        self.isSpoiler = isSpoiler
     }
 }
 
@@ -92,15 +94,19 @@ public final class TextNodeBlockQuoteData: NSObject {
     public let secondaryColor: UIColor?
     public let tertiaryColor: UIColor?
     public let backgroundColor: UIColor
+    /// A fill the block is drawn with instead of its tint (`InteractiveTextNode` otherwise tints its block template with
+    /// `color`, and does not draw `backgroundColor`).
+    public let fillColor: UIColor?
     public let isCollapsible: Bool
     
-    public init(kind: Kind, title: NSAttributedString?, color: UIColor, secondaryColor: UIColor?, tertiaryColor: UIColor?, backgroundColor: UIColor, isCollapsible: Bool) {
+    public init(kind: Kind, title: NSAttributedString?, color: UIColor, secondaryColor: UIColor?, tertiaryColor: UIColor?, backgroundColor: UIColor, fillColor: UIColor? = nil, isCollapsible: Bool) {
         self.kind = kind
         self.title = title
         self.color = color
         self.secondaryColor = secondaryColor
         self.tertiaryColor = tertiaryColor
         self.backgroundColor = backgroundColor
+        self.fillColor = fillColor
         self.isCollapsible = isCollapsible
         
         super.init()
@@ -136,6 +142,13 @@ public final class TextNodeBlockQuoteData: NSObject {
                 return false
             }
         } else if (self.tertiaryColor == nil) != (other.tertiaryColor == nil) {
+            return false
+        }
+        if let lhsFillColor = self.fillColor, let rhsFillColor = other.fillColor {
+            if !lhsFillColor.isEqual(rhsFillColor) {
+                return false
+            }
+        } else if (self.fillColor == nil) != (other.fillColor == nil) {
             return false
         }
         
@@ -400,6 +413,7 @@ public final class TextNodeLayout: NSObject {
     public let hasRTL: Bool
     public let spoilers: [(NSRange, CGRect)]
     public let spoilerWords: [(NSRange, CGRect)]
+    public let strikethroughs: [(NSRange, CGRect)]
     public let embeddedItems: [TextNodeLayout.EmbeddedItem]
     
     fileprivate init(attributedString: NSAttributedString?, maximumNumberOfLines: Int, truncationType: CTLineTruncationType, constrainedSize: CGSize, explicitAlignment: NSTextAlignment, resolvedAlignment: NSTextAlignment, verticalAlignment: TextVerticalAlignment, lineSpacing: CGFloat, cutout: TextNodeCutout?, insets: UIEdgeInsets, size: CGSize, rawTextSize: CGSize, truncated: Bool, firstLineOffset: CGFloat, lines: [TextNodeLine], blockQuotes: [TextNodeBlockQuote], backgroundColor: UIColor?, lineColor: UIColor?, textShadowColor: UIColor?, textShadowBlur: CGFloat?, textStroke: (UIColor, CGFloat)?, displaySpoilers: Bool) {
@@ -428,6 +442,7 @@ public final class TextNodeLayout: NSObject {
         var hasRTL = false
         var spoilers: [(NSRange, CGRect)] = []
         var spoilerWords: [(NSRange, CGRect)] = []
+        var strikethroughs: [(NSRange, CGRect)] = []
         var embeddedItems: [TextNodeLayout.EmbeddedItem] = []
         for line in lines {
             if line.isRTL {
@@ -446,10 +461,13 @@ public final class TextNodeLayout: NSObject {
             
             spoilers.append(contentsOf: line.spoilers.map { ( $0.range, $0.frame.offsetBy(dx: lineFrame.minX, dy: lineFrame.minY)) })
             spoilerWords.append(contentsOf: line.spoilerWords.map { ( $0.range, $0.frame.offsetBy(dx: lineFrame.minX, dy: lineFrame.minY)) })
+            strikethroughs.append(contentsOf: line.strikethroughs.map { ( $0.range, $0.frame.offsetBy(dx: lineFrame.minX, dy: lineFrame.minY)) })
             for embeddedItem in line.embeddedItems {
                 var textColor: UIColor?
                 if let attributedString = attributedString, embeddedItem.range.location < attributedString.length {
-                    if let color = attributedString.attribute(.foregroundColor, at: embeddedItem.range.location, effectiveRange: nil) as? UIColor {
+                    if let color = attributedString.attribute(TextNode.embeddedItemColorKey, at: embeddedItem.range.location, effectiveRange: nil) as? UIColor {
+                        textColor = color
+                    } else if let color = attributedString.attribute(.foregroundColor, at: embeddedItem.range.location, effectiveRange: nil) as? UIColor {
                         textColor = color
                     }
                     if textColor == nil {
@@ -464,7 +482,13 @@ public final class TextNodeLayout: NSObject {
         self.hasRTL = hasRTL
         self.spoilers = spoilers
         self.spoilerWords = spoilerWords
+        self.strikethroughs = strikethroughs
         self.embeddedItems = embeddedItems
+    }
+    
+    /// Image attachments' frames, relative to their line's origin; for tests.
+    var lineAttachmentFrames: [(range: NSRange, frame: CGRect)] {
+        return self.lines.flatMap { line in line.attachments.map { (range: $0.range, frame: $0.frame) } }
     }
     
     public func areLinesEqual(to other: TextNodeLayout) -> Bool {
@@ -775,6 +799,35 @@ public final class TextNodeLayout: NSObject {
         return nil
     }
     
+    public func enumerateRenderedLines(in bounds: CGRect, _ body: (CTLine, CGPoint) -> Void) {
+        var offset = CGPoint(x: self.insets.left, y: self.insets.top)
+        switch self.verticalAlignment {
+        case .top:
+            break
+        case .middle:
+            offset.y += floor((bounds.height - self.size.height) / 2.0)
+        case .bottom:
+            offset.y += floor(bounds.height - self.size.height)
+        }
+        offset.y += self.lines.first?.descent ?? 0.0
+        for line in self.lines {
+            var frame = line.frame
+            frame.origin.y += offset.y - line.descent
+            switch self.resolvedAlignment {
+            case .center:
+                frame.origin.x = offset.x + floor((bounds.width - frame.width) / 2.0)
+            case .right:
+                frame.origin.x = offset.x + bounds.width - frame.width
+            case .natural where line.isRTL:
+                frame.origin.x = offset.x + floor(bounds.width - frame.width)
+                frame = displayLineFrame(frame: frame, isRTL: line.isRTL, boundingRect: CGRect(origin: .zero, size: bounds.size), cutout: self.cutout)
+            default:
+                frame.origin.x += offset.x
+            }
+            body(line.line, frame.origin)
+        }
+    }
+
     public func linesRects() -> [CGRect] {
         var rects: [CGRect] = []
         for line in self.lines {
@@ -1178,22 +1231,94 @@ private func addEmbeddedItem(item: AnyHashable, line: TextNodeLine, ascent: CGFl
     line.embeddedItems.append(TextNodeEmbeddedItem(range: NSMakeRange(startIndex, endIndex - startIndex + 1), frame: CGRect(x: min(leftOffset, rightOffset), y: descent - (ascent + descent), width: abs(rightOffset - leftOffset) + rightInset, height: ascent + descent), item: item))
 }
 
-private func addAttachment(attachment: UIImage, line: TextNodeLine, ascent: CGFloat, descent: CGFloat, startIndex: Int, endIndex: Int, rightInset: CGFloat = 0.0) {
+/// The horizontal extent of an attachment's glyphs in its line, which the attachment's image is drawn centred in. The
+/// glyphs' own positions, not the line's offsets for the string indices: at the end of a line, or where the attachment
+/// touches a run of the other direction, those offsets lie on the line's or the other run's edge.
+private func attachmentOffsets(line: CTLine, startIndex: Int, endIndex: Int) -> (left: CGFloat, right: CGFloat) {
+    var glyphExtent: (minX: CGFloat, maxX: CGFloat)?
+    for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+        let runRange = CTRunGetStringRange(run)
+        let glyphCount = CTRunGetGlyphCount(run)
+        if glyphCount == 0 || runRange.location >= endIndex || runRange.location + runRange.length <= startIndex {
+            continue
+        }
+        var stringIndices = [CFIndex](repeating: 0, count: glyphCount)
+        var positions = [CGPoint](repeating: CGPoint(), count: glyphCount)
+        var advances = [CGSize](repeating: CGSize(), count: glyphCount)
+        CTRunGetStringIndices(run, CFRangeMake(0, glyphCount), &stringIndices)
+        CTRunGetPositions(run, CFRangeMake(0, glyphCount), &positions)
+        CTRunGetAdvances(run, CFRangeMake(0, glyphCount), &advances)
+        for i in 0 ..< glyphCount where stringIndices[i] >= startIndex && stringIndices[i] < endIndex {
+            let minX = positions[i].x
+            let maxX = positions[i].x + advances[i].width
+            if let current = glyphExtent {
+                glyphExtent = (min(current.minX, minX), max(current.maxX, maxX))
+            } else {
+                glyphExtent = (minX, maxX)
+            }
+        }
+    }
+    if let glyphExtent {
+        return (floor(glyphExtent.minX), ceil(glyphExtent.maxX))
+    }
+    
+    // No glyph of its own (elided under a custom truncation token, or inside another character's cluster).
     var secondaryLeftOffset: CGFloat = 0.0
-    let rawLeftOffset = CTLineGetOffsetForStringIndex(line.line, startIndex, &secondaryLeftOffset)
+    let rawLeftOffset = CTLineGetOffsetForStringIndex(line, startIndex, &secondaryLeftOffset)
     var leftOffset = floor(rawLeftOffset)
     if !rawLeftOffset.isEqual(to: secondaryLeftOffset) {
         leftOffset = floor(secondaryLeftOffset)
     }
     
     var secondaryRightOffset: CGFloat = 0.0
-    let rawRightOffset = CTLineGetOffsetForStringIndex(line.line, endIndex, &secondaryRightOffset)
+    let rawRightOffset = CTLineGetOffsetForStringIndex(line, endIndex, &secondaryRightOffset)
     var rightOffset = ceil(rawRightOffset)
     if !rawRightOffset.isEqual(to: secondaryRightOffset) {
         rightOffset = ceil(secondaryRightOffset)
     }
+    return (leftOffset, rightOffset)
+}
+
+private func addAttachment(attachment: UIImage, line: TextNodeLine, ascent: CGFloat, descent: CGFloat, startIndex: Int, endIndex: Int, rightInset: CGFloat = 0.0) {
+    let (leftOffset, rightOffset) = attachmentOffsets(line: line.line, startIndex: startIndex, endIndex: endIndex)
     
     line.attachments.append(TextNodeAttachment(range: NSMakeRange(startIndex, endIndex - startIndex), frame: CGRect(x: min(leftOffset, rightOffset), y: descent - (ascent + descent), width: abs(rightOffset - leftOffset) + rightInset, height: ascent + descent), attachment: attachment))
+}
+
+public extension TextNodeLayout {
+    /// Whether the text has content a text node drawing only `.emoji` (`TextNode.renderContentTypes`) draws: a run in
+    /// the emoji font, or an image attachment drawn as it is (`.alwaysOriginal`), on a drawn line or its truncation
+    /// token, as `TextNode` splits them. (Decorations, which it does not split, are not counted.) A host that splits a
+    /// text into a node without its emoji and one with only them needs the second only then.
+    var hasEmojiContent: Bool {
+        func hasEmojiRun(_ line: CTLine) -> Bool {
+            guard let runs = CTLineGetGlyphRuns(line) as? [CTRun] else {
+                return false
+            }
+            for run in runs {
+                let attributes = CTRunGetAttributes(run) as NSDictionary
+                if attributes["Attribute__EmbeddedItem"] != nil {
+                    continue
+                }
+                if let font = attributes["NSFont"] as? UIFont, font.fontName.contains("ColorEmoji") {
+                    return true
+                }
+            }
+            return false
+        }
+        for line in self.lines {
+            if line.attachments.contains(where: { $0.attachment.renderingMode == .alwaysOriginal }) {
+                return true
+            }
+            if hasEmojiRun(line.line) {
+                return true
+            }
+            if let (trailingLine, _) = line.additionalTrailingLine, hasEmojiRun(trailingLine) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 public protocol TextNodeProtocol: ASDisplayNode {
@@ -1203,6 +1328,11 @@ public protocol TextNodeProtocol: ASDisplayNode {
 }
 
 open class TextNode: ASDisplayNode, TextNodeProtocol {
+    /// An embedded item's colour (a template custom emoji's) when not its range's foreground colour: for a text drawn
+    /// white and tinted by its layer, whose emoji (a sublayer the tint does not reach) keep the text's colour while the
+    /// range stays white (a strikethrough through it is drawn in the range's colour).
+    public static let embeddedItemColorKey = NSAttributedString.Key(rawValue: "Attribute__EmbeddedItemColor")
+
     public struct RenderContentTypes: OptionSet {
         public var rawValue: Int
         
@@ -1228,8 +1358,26 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
         }
     }
     
+    private static func shouldRenderAttachment(_ image: UIImage, renderContentTypes: RenderContentTypes) -> Bool {
+        if renderContentTypes == .all {
+            return true
+        }
+        if image.renderingMode == .alwaysOriginal {
+            return renderContentTypes.contains(.emoji)
+        } else {
+            return renderContentTypes.contains(.text)
+        }
+    }
+
     public internal(set) var cachedLayout: TextNodeLayout?
-    public var renderContentTypes: RenderContentTypes = .all
+    /// What it draws: its text, its emoji, or both. A change redraws it (its layout may be reused as it is).
+    public var renderContentTypes: RenderContentTypes = .all {
+        didSet {
+            if self.renderContentTypes != oldValue {
+                self.setNeedsDisplay()
+            }
+        }
+    }
     
     public var currentText: NSAttributedString? {
         return self.cachedLayout?.attributedString
@@ -1575,7 +1723,8 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                 
                 if let lineRange = line.range {
                     attributedString.enumerateAttributes(in: lineRange, options: []) { attributes, range, _ in
-                        if attributes[NSAttributedString.Key(rawValue: "TelegramSpoiler")] != nil || attributes[NSAttributedString.Key(rawValue: "Attribute__Spoiler")] != nil {
+                        let isSpoiler = attributes[NSAttributedString.Key(rawValue: "TelegramSpoiler")] != nil || attributes[NSAttributedString.Key(rawValue: "Attribute__Spoiler")] != nil
+                        if isSpoiler {
                             var ascent: CGFloat = 0.0
                             var descent: CGFloat = 0.0
                             CTLineGetTypographicBounds(line.line, &ascent, &descent, nil)
@@ -1604,12 +1753,14 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                             }
                             
                             addSpoiler(line: line, ascent: ascent, descent: descent, startIndex: range.location, endIndex: range.location + range.length)
-                        } else if let _ = attributes[NSAttributedString.Key.strikethroughStyle] {
+                        }
+                        
+                        if let _ = attributes[NSAttributedString.Key.strikethroughStyle] {
                             let clampedEnd = max(range.location, min(lineRange.location + lineRange.length, range.location + range.length))
                             let lowerX = floor(CTLineGetOffsetForStringIndex(line.line, range.location, nil))
                             let upperX = ceil(CTLineGetOffsetForStringIndex(line.line, clampedEnd, nil))
                             let x = lowerX < upperX ? lowerX : upperX
-                            line.strikethroughs.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: line.frame.height), color: nil, style: .single))
+                            line.strikethroughs.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: line.frame.height), color: nil, style: .single, isSpoiler: isSpoiler))
                         }
                         
                         if let embeddedItem = (attributes[NSAttributedString.Key(rawValue: "TelegramEmbeddedItem")] as? AnyHashable ?? attributes[NSAttributedString.Key(rawValue: "Attribute__EmbeddedItem")] as? AnyHashable) {
@@ -1859,26 +2010,8 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                 embeddedItems.append(TextNodeEmbeddedItem(range: NSMakeRange(startIndex, endIndex - startIndex + 1), frame: CGRect(x: min(leftOffset, rightOffset), y: descent - (ascent + descent), width: abs(rightOffset - leftOffset) + rightInset, height: ascent + descent), item: item))
             }
             
-            func addAttachment(attachment: UIImage, line: CTLine, ascent: CGFloat, descent: CGFloat, startIndex: Int, endIndex: Int, isAtEndOfTheLine: Bool, rightInset: CGFloat = 0.0) {
-                var secondaryLeftOffset: CGFloat = 0.0
-                let rawLeftOffset = CTLineGetOffsetForStringIndex(line, startIndex, &secondaryLeftOffset)
-                var leftOffset = floor(rawLeftOffset)
-                if !rawLeftOffset.isEqual(to: secondaryLeftOffset) {
-                    leftOffset = floor(secondaryLeftOffset)
-                }
-                
-                var rightOffset: CGFloat = leftOffset
-                if isAtEndOfTheLine {
-                    let rawRightOffset = CTLineGetTypographicBounds(line, nil, nil, nil)
-                    rightOffset = floor(rawRightOffset)
-                } else {
-                    var secondaryRightOffset: CGFloat = 0.0
-                    let rawRightOffset = CTLineGetOffsetForStringIndex(line, endIndex, &secondaryRightOffset)
-                    rightOffset = ceil(rawRightOffset)
-                    if !rawRightOffset.isEqual(to: secondaryRightOffset) {
-                        rightOffset = ceil(secondaryRightOffset)
-                    }
-                }
+            func addAttachment(attachment: UIImage, line: CTLine, ascent: CGFloat, descent: CGFloat, startIndex: Int, endIndex: Int, rightInset: CGFloat = 0.0) {
+                let (leftOffset, rightOffset) = attachmentOffsets(line: line, startIndex: startIndex, endIndex: endIndex)
                 
                 attachments.append(TextNodeAttachment(range: NSMakeRange(startIndex, endIndex - startIndex), frame: CGRect(x: min(leftOffset, rightOffset), y: descent - (ascent + descent), width: abs(rightOffset - leftOffset) + rightInset, height: ascent + descent), attachment: attachment))
             }
@@ -2017,7 +2150,8 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                 var headIndent: CGFloat = 0.0
                 if brokenLineRange.location >= 0 && brokenLineRange.length > 0 && brokenLineRange.location + brokenLineRange.length <= attributedString.length {
                     attributedString.enumerateAttributes(in: NSMakeRange(brokenLineRange.location, brokenLineRange.length), options: []) { attributes, range, _ in
-                        if attributes[NSAttributedString.Key(rawValue: "TelegramSpoiler")] != nil || attributes[NSAttributedString.Key(rawValue: "Attribute__Spoiler")] != nil {
+                        let isSpoiler = attributes[NSAttributedString.Key(rawValue: "TelegramSpoiler")] != nil || attributes[NSAttributedString.Key(rawValue: "Attribute__Spoiler")] != nil
+                        if isSpoiler {
                             var ascent: CGFloat = 0.0
                             var descent: CGFloat = 0.0
                             CTLineGetTypographicBounds(coreTextLine, &ascent, &descent, nil)
@@ -2046,24 +2180,26 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                             }
                             
                             addSpoiler(line: coreTextLine, ascent: ascent, descent: descent, startIndex: range.location, endIndex: range.location + range.length)
-                        } else if let _ = attributes[NSAttributedString.Key(rawValue: "TelegramBackground")] {
+                        }
+                        
+                        if let _ = attributes[NSAttributedString.Key(rawValue: "TelegramBackground")] {
                             let clampedEnd = max(range.location, min(brokenLineRange.location + brokenLineRange.length, range.location + range.length))
                             let lowerX = floor(CTLineGetOffsetForStringIndex(coreTextLine, range.location, nil))
                             let upperX = ceil(CTLineGetOffsetForStringIndex(coreTextLine, clampedEnd, nil))
                             let x = lowerX < upperX ? lowerX : upperX
-                            backgrounds.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single))
+                            backgrounds.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single, isSpoiler: isSpoiler))
                         } else if let _ = attributes[NSAttributedString.Key.strikethroughStyle] {
                             let clampedEnd = max(range.location, min(brokenLineRange.location + brokenLineRange.length, range.location + range.length))
                             let lowerX = floor(CTLineGetOffsetForStringIndex(coreTextLine, range.location, nil))
                             let upperX = ceil(CTLineGetOffsetForStringIndex(coreTextLine, clampedEnd, nil))
                             let x = lowerX < upperX ? lowerX : upperX
-                            strikethroughs.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single))
+                            strikethroughs.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single, isSpoiler: isSpoiler))
                         } else if let underlineStyle = attributes[NSAttributedString.Key.underlineStyle] as? Int {
                             let clampedEnd = max(range.location, min(brokenLineRange.location + brokenLineRange.length, range.location + range.length))
                             let lowerX = floor(CTLineGetOffsetForStringIndex(coreTextLine, range.location, nil))
                             let upperX = ceil(CTLineGetOffsetForStringIndex(coreTextLine, clampedEnd, nil))
                             let x = lowerX < upperX ? lowerX : upperX
-                            underlines.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: attributes[NSAttributedString.Key.underlineColor] as? UIColor, style: underlineStyle == NSUnderlineStyle.patternDot.rawValue ? .wavy : .single))
+                            underlines.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: attributes[NSAttributedString.Key.underlineColor] as? UIColor, style: underlineStyle == NSUnderlineStyle.patternDot.rawValue ? .wavy : .single, isSpoiler: isSpoiler))
                         } else if let paragraphStyle = attributes[NSAttributedString.Key.paragraphStyle] as? NSParagraphStyle {
                             headIndent = paragraphStyle.headIndent
                         }
@@ -2083,7 +2219,7 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                             var descent: CGFloat = 0.0
                             CTLineGetTypographicBounds(coreTextLine, &ascent, &descent, nil)
 
-                            addAttachment(attachment: attachment, line: coreTextLine, ascent: ascent, descent: descent, startIndex: range.location, endIndex: max(range.location, min(lineRange.location + lineRange.length, range.location + range.length)), isAtEndOfTheLine: range.location + range.length >= lineRange.location + lineRange.length - 1)
+                            addAttachment(attachment: attachment, line: coreTextLine, ascent: ascent, descent: descent, startIndex: range.location, endIndex: max(range.location, min(lineRange.location + lineRange.length, range.location + range.length)))
                         }
                     }
                 }
@@ -2147,7 +2283,8 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                     
                     var headIndent: CGFloat = 0.0
                     attributedString.enumerateAttributes(in: NSMakeRange(lineRange.location, lineRange.length), options: []) { attributes, range, _ in
-                        if attributes[NSAttributedString.Key(rawValue: "TelegramSpoiler")] != nil || attributes[NSAttributedString.Key(rawValue: "Attribute__Spoiler")] != nil {
+                        let isSpoiler = attributes[NSAttributedString.Key(rawValue: "TelegramSpoiler")] != nil || attributes[NSAttributedString.Key(rawValue: "Attribute__Spoiler")] != nil
+                        if isSpoiler {
                             var ascent: CGFloat = 0.0
                             var descent: CGFloat = 0.0
                             CTLineGetTypographicBounds(coreTextLine, &ascent, &descent, nil)
@@ -2176,24 +2313,26 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                             }
                             
                             addSpoiler(line: coreTextLine, ascent: ascent, descent: descent, startIndex: range.location, endIndex: range.location + range.length)
-                        } else if let _ = attributes[NSAttributedString.Key(rawValue: "TelegramBackground")] {
+                        }
+                        
+                        if let _ = attributes[NSAttributedString.Key(rawValue: "TelegramBackground")] {
                             let clampedEnd = max(range.location, min(lineRange.location + lineRange.length, range.location + range.length))
                             let lowerX = floor(CTLineGetOffsetForStringIndex(coreTextLine, range.location, nil))
                             let upperX = ceil(CTLineGetOffsetForStringIndex(coreTextLine, clampedEnd, nil))
                             let x = lowerX < upperX ? lowerX : upperX
-                            backgrounds.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single))
+                            backgrounds.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single, isSpoiler: isSpoiler))
                         } else if let _ = attributes[NSAttributedString.Key.strikethroughStyle] {
                             let clampedEnd = max(range.location, min(lineRange.location + lineRange.length, range.location + range.length))
                             let lowerX = floor(CTLineGetOffsetForStringIndex(coreTextLine, range.location, nil))
                             let upperX = ceil(CTLineGetOffsetForStringIndex(coreTextLine, clampedEnd, nil))
                             let x = lowerX < upperX ? lowerX : upperX
-                            strikethroughs.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single))
+                            strikethroughs.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: nil, style: .single, isSpoiler: isSpoiler))
                         } else if let underlineStyle = attributes[NSAttributedString.Key.underlineStyle] as? Int {
                             let clampedEnd = max(range.location, min(lineRange.location + lineRange.length, range.location + range.length))
                             let lowerX = floor(CTLineGetOffsetForStringIndex(coreTextLine, range.location, nil))
                             let upperX = ceil(CTLineGetOffsetForStringIndex(coreTextLine, clampedEnd, nil))
                             let x = lowerX < upperX ? lowerX : upperX
-                            underlines.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: attributes[NSAttributedString.Key.underlineColor] as? UIColor, style: underlineStyle == NSUnderlineStyle.patternDot.rawValue ? .wavy : .single))
+                            underlines.append(TextNodeStrikethrough(range: range, frame: CGRect(x: x, y: 0.0, width: abs(upperX - lowerX), height: fontLineHeight), color: attributes[NSAttributedString.Key.underlineColor] as? UIColor, style: underlineStyle == NSUnderlineStyle.patternDot.rawValue ? .wavy : .single, isSpoiler: isSpoiler))
                         } else if let paragraphStyle = attributes[NSAttributedString.Key.paragraphStyle] as? NSParagraphStyle {
                             headIndent = paragraphStyle.headIndent
                         }
@@ -2213,7 +2352,7 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                             var descent: CGFloat = 0.0
                             CTLineGetTypographicBounds(coreTextLine, &ascent, &descent, nil)
 
-                            addAttachment(attachment: attachment, line: coreTextLine, ascent: ascent, descent: descent, startIndex: range.location, endIndex: max(range.location, min(lineRange.location + lineRange.length, range.location + range.length)), isAtEndOfTheLine: range.location + range.length >= lineRange.location + lineRange.length - 1)
+                            addAttachment(attachment: attachment, line: coreTextLine, ascent: ascent, descent: descent, startIndex: range.location, endIndex: max(range.location, min(lineRange.location + lineRange.length, range.location + range.length)))
                         }
                     }
                     
@@ -2587,6 +2726,10 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                 
                 for attachment in line.attachments {
                     let image = attachment.attachment
+                    if !TextNode.shouldRenderAttachment(image, renderContentTypes: renderContentTypes) {
+                        continue
+                    }
+
                     var textColor: UIColor?
                     layout.attributedString?.enumerateAttributes(in: attachment.range, options: []) { attributes, range, _ in
                         if let color = attributes[NSAttributedString.Key.foregroundColor] as? UIColor {
@@ -2616,9 +2759,14 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                     }
                 }
                 
+                let hasHiddenSpoilers = !layout.displaySpoilers && !line.spoilers.isEmpty
+                
                 if drawUnderlinesManually {
                     for strikethrough in line.underlines {
                         guard let lineRange = line.range else {
+                            continue
+                        }
+                        if hasHiddenSpoilers && strikethrough.isSpoiler {
                             continue
                         }
                         var textColor: UIColor?
@@ -2678,6 +2826,9 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                         guard let lineRange = line.range else {
                             continue
                         }
+                        if hasHiddenSpoilers && background.isSpoiler {
+                            continue
+                        }
                         var textColor: UIColor?
                         layout.attributedString?.enumerateAttributes(in: NSMakeRange(lineRange.location, lineRange.length), options: []) { attributes, range, _ in
                             if range == background.range, let color = attributes[NSAttributedString.Key.foregroundColor] as? UIColor {
@@ -2696,6 +2847,9 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                 if !line.strikethroughs.isEmpty {
                     for strikethrough in line.strikethroughs {
                         guard let lineRange = line.range else {
+                            continue
+                        }
+                        if hasHiddenSpoilers && strikethrough.isSpoiler {
                             continue
                         }
                         var textColor: UIColor?
@@ -2735,6 +2889,19 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
                             let attributes = CTRunGetAttributes(run) as NSDictionary
                             if attributes["Attribute__EmbeddedItem"] != nil {
                                 continue
+                            }
+                            
+                            // As the line's own runs: a split drawing draws its text and its emoji in separate passes.
+                            if renderContentTypes != .all {
+                                if let font = attributes["NSFont"] as? UIFont, font.fontName.contains("ColorEmoji") {
+                                    if !renderContentTypes.contains(.emoji) {
+                                        continue
+                                    }
+                                } else {
+                                    if !renderContentTypes.contains(.text) {
+                                        continue
+                                    }
+                                }
                             }
                             
                             var fixDoubleEmoji = false
@@ -2840,7 +3007,15 @@ open class TextNode: ASDisplayNode, TextNodeProtocol {
 
 open class TextView: UIView {
     public internal(set) var cachedLayout: TextNodeLayout?
-    
+    /// What it draws: its text, its emoji, or both (`SplitTintTextView` draws them in two layers).
+    public var renderContentTypes: TextNode.RenderContentTypes = .all {
+        didSet {
+            if self.renderContentTypes != oldValue {
+                self.setNeedsDisplay()
+            }
+        }
+    }
+
     override public init(frame: CGRect) {
         super.init(frame: frame)
         
@@ -2913,7 +3088,7 @@ open class TextView: UIView {
         context.setAllowsFontSubpixelQuantization(true)
         context.setShouldSubpixelQuantizeFonts(true)
         
-        TextNode.draw(rect, withParameters: TextNode.DrawingParameters(cachedLayout: layout, renderContentTypes: .all), isCancelled: { false }, isRasterizing: false)
+        TextNode.draw(rect, withParameters: TextNode.DrawingParameters(cachedLayout: layout, renderContentTypes: self.renderContentTypes), isCancelled: { false }, isRasterizing: false)
     }
     
     public static func asyncLayout(_ maybeView: TextView?) -> (TextNodeLayoutArguments) -> (TextNodeLayout, () -> TextView) {

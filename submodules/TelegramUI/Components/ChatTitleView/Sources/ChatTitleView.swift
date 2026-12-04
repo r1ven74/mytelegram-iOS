@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import AsyncDisplayKit
 import Display
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import LegacyComponents
@@ -29,15 +28,15 @@ private let subtitleFont = Font.regular(13.0)
 
 public enum ChatTitleContent: Equatable {
     public struct PeerData: Equatable {
-        public var peerId: PeerId
-        public var peer: Peer?
+        public var peerId: EnginePeer.Id
+        public var peer: EngineRawPeer?
         public var isContact: Bool
         public var isSavedMessages: Bool
         public var notificationSettings: TelegramPeerNotificationSettings?
-        public var peerPresences: [PeerId: PeerPresence]
-        public var cachedData: CachedPeerData?
-        
-        public init(peerId: PeerId, peer: Peer?, isContact: Bool, isSavedMessages: Bool, notificationSettings: TelegramPeerNotificationSettings?, peerPresences: [PeerId: PeerPresence], cachedData: CachedPeerData?) {
+        public var peerPresences: [EnginePeer.Id: EngineRawPeerPresence]
+        public var cachedData: EngineCachedPeerData?
+
+        public init(peerId: EnginePeer.Id, peer: EngineRawPeer?, isContact: Bool, isSavedMessages: Bool, notificationSettings: TelegramPeerNotificationSettings?, peerPresences: [EnginePeer.Id: EngineRawPeerPresence], cachedData: EngineCachedPeerData?) {
             self.peerId = peerId
             self.peer = peer
             self.isContact = isContact
@@ -47,7 +46,7 @@ public enum ChatTitleContent: Equatable {
             self.cachedData = cachedData
         }
         
-        public init(peerView: PeerView) {
+        public init(peerView: EngineRawPeerView) {
             self.init(peerId: peerView.peerId, peer: peerViewMainPeer(peerView), isContact: peerView.peerIsContact, isSavedMessages: false, notificationSettings: peerView.notificationSettings as? TelegramPeerNotificationSettings, peerPresences: peerView.peerPresences, cachedData: peerView.cachedData)
         }
         
@@ -110,14 +109,14 @@ public enum ChatTitleContent: Equatable {
         }
     }
     
-    case peer(peerView: PeerData, customTitle: String?, customSubtitle: String?, onlineMemberCount: (total: Int32?, recent: Int32?), isScheduledMessages: Bool, isMuted: Bool?, customMessageCount: Int?, isEnabled: Bool)
+    case peer(peerView: PeerData, customTitle: String?, customSubtitle: String?, onlineMemberCount: (total: Int32?, recent: Int32?), isScheduledMessages: Bool, isMuted: Bool?, customMessageCount: Int?, hidePeerStatus: Bool, isEnabled: Bool)
     case replyThread(type: ReplyThreadType, count: Int)
     case custom(title: [TitleTextItem], subtitle: String?, isEnabled: Bool)
     
     public static func ==(lhs: ChatTitleContent, rhs: ChatTitleContent) -> Bool {
         switch lhs {
-        case let .peer(peerView, customTitle, customSubtitle, onlineMemberCount, isScheduledMessages, isMuted, customMessageCount, isEnabled):
-            if case let .peer(rhsPeerView, rhsCustomTitle, rhsCustomSubtitle, rhsOnlineMemberCount, rhsIsScheduledMessages, rhsIsMuted, rhsCustomMessageCount, rhsIsEnabled) = rhs {
+        case let .peer(peerView, customTitle, customSubtitle, onlineMemberCount, isScheduledMessages, isMuted, customMessageCount, hidePeerStatus, isEnabled):
+            if case let .peer(rhsPeerView, rhsCustomTitle, rhsCustomSubtitle, rhsOnlineMemberCount, rhsIsScheduledMessages, rhsIsMuted, rhsCustomMessageCount, rhsHidePeerStatus, rhsIsEnabled) = rhs {
                 if peerView != rhsPeerView {
                     return false
                 }
@@ -137,6 +136,9 @@ public enum ChatTitleContent: Equatable {
                     return false
                 }
                 if customMessageCount != rhsCustomMessageCount {
+                    return false
+                }
+                if hidePeerStatus != rhsHidePeerStatus {
                     return false
                 }
                 if isEnabled != rhsIsEnabled {
@@ -172,6 +174,8 @@ enum ChatTitleCredibilityIcon: Equatable {
     case none
     case fake
     case scam
+    /// The server marked the chat as spam (`PeerStatusSettings.Flags.spam`).
+    case spam
     case verified
     case premium
     case emojiStatus(PeerEmojiStatus)
@@ -186,6 +190,11 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
     }
     
     private let context: AccountContext
+    
+    /// An agent bot's chat shows the agent's model under the title, and follows it when it changes.
+    private var isObservingAgentSettings = false
+    private var agentModelName: String?
+    private let agentSettingsDisposable = MetaDisposable()
     
     private var theme: PresentationTheme
     private var strings: PresentationStrings
@@ -269,7 +278,7 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
                 var titleStatusIcon: ChatTitleCredibilityIcon = .none
                 var isEnabled = true
                 switch titleContent {
-                    case let .peer(peerView, customTitle, _, _, isScheduledMessages, isMuted, _, isEnabledValue):
+                    case let .peer(peerView, customTitle, _, _, isScheduledMessages, isMuted, _, hidePeerStatus, isEnabledValue):
                         if peerView.peerId.isReplies {
                             let typeText: String = self.strings.DialogList_Replies
                             segments = [.text(0, NSAttributedString(string: typeText, font: titleFont, textColor: titleTheme.rootController.navigationBar.primaryTextColor))]
@@ -302,11 +311,13 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
                                 }
                                 if peer.id != self.context.account.peerId {
                                     let premiumConfiguration = PremiumConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 })
-                                    if peer.isFake {
+                                    if let cachedData = peerView.cachedData as? CachedUserData, let peerStatusSettings = cachedData.peerStatusSettings, peerStatusSettings.contains(.spam) {
+                                        titleCredibilityIcon = .spam
+                                    } else if peer.isFake {
                                         titleCredibilityIcon = .fake
                                     } else if peer.isScam {
                                         titleCredibilityIcon = .scam
-                                    } else if let emojiStatus = peer.emojiStatus {
+                                    } else if !hidePeerStatus, let emojiStatus = peer.emojiStatus {
                                         titleStatusIcon = .emojiStatus(emojiStatus)
                                     } else if peer.isPremium && !premiumConfiguration.isPremiumDisabled {
                                         titleCredibilityIcon = .premium
@@ -476,8 +487,8 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
                 
                 var enableAnimation = false
                 switch titleContent {
-                case let .peer(_, customTitle, _, _, _, _, _, _):
-                    if case let .peer(_, previousCustomTitle, _, _, _, _, _, _) = oldValue {
+                case let .peer(_, customTitle, _, _, _, _, _, _, _):
+                    if case let .peer(_, previousCustomTitle, _, _, _, _, _, _, _) = oldValue {
                         if customTitle != previousCustomTitle {
                             enableAnimation = false
                         }
@@ -503,7 +514,7 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
         var inputActivitiesAllowed = true
         if let titleContent = self.titleContent {
             switch titleContent {
-            case let .peer(peerView, _, _, _, isScheduledMessages, _, _, _):
+            case let .peer(peerView, _, _, _, isScheduledMessages, _, _, _, _):
                 if let peer = peerView.peer {
                     if peer.id == self.context.account.peerId || isScheduledMessages || peer.id.isRepliesOrVerificationCodes {
                         inputActivitiesAllowed = false
@@ -604,7 +615,7 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
             } else {
                 if let titleContent = self.titleContent {
                     switch titleContent {
-                        case let .peer(peerView, customTitle, customSubtitle, onlineMemberCount, isScheduledMessages, _, customMessageCount, _):
+                        case let .peer(peerView, customTitle, customSubtitle, onlineMemberCount, isScheduledMessages, _, customMessageCount, _, _):
                             if let customSubtitle {
                                 let string = NSAttributedString(string: customSubtitle, font: subtitleFont, textColor: titleTheme.rootController.navigationBar.secondaryTextColor)
                                 state = .info(string, .generic)
@@ -625,6 +636,12 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
                                     } else if user.flags.contains(.isSupport) {
                                         let statusText = self.strings.Bot_GenericSupportStatus
                                         
+                                        let string = NSAttributedString(string: statusText, font: subtitleFont, textColor: titleTheme.rootController.navigationBar.secondaryTextColor)
+                                        state = .info(string, .generic)
+                                    } else if let _ = user.botInfo, isAgentBotPeer(appConfiguration: self.context.currentAppConfiguration.with({ $0 }), peerId: user.id) {
+                                        self.observeAgentSettings()
+                                        // Until the agent's settings are known, a bot's usual status.
+                                        let statusText = self.agentModelName ?? self.strings.Bot_GenericBotStatus
                                         let string = NSAttributedString(string: statusText, font: subtitleFont, textColor: titleTheme.rootController.navigationBar.secondaryTextColor)
                                         state = .info(string, .generic)
                                     } else if let _ = user.botInfo {
@@ -755,6 +772,31 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
         } else {
             return false
         }
+    }
+    
+    deinit {
+        self.agentSettingsDisposable.dispose()
+    }
+    
+    private func observeAgentSettings() {
+        // While the agent API is parked (`agentApiIsAvailable` false) the title keeps a bot's usual status, not a
+        // model name cached before.
+        if self.isObservingAgentSettings || !agentApiIsAvailable {
+            return
+        }
+        self.isObservingAgentSettings = true
+        self.agentSettingsDisposable.set((self.context.engine.agent.cachedSettings()
+        |> map { settings -> String? in
+            return settings?.modelName ?? settings?.model
+        }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).startStrict(next: { [weak self] modelName in
+            guard let self, self.agentModelName != modelName else {
+                return
+            }
+            self.agentModelName = modelName
+            let _ = self.updateStatus()
+        }))
     }
     
     public init(context: AccountContext, theme: PresentationTheme, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, nameDisplayOrder: PresentationPersonNameOrder, animationCache: AnimationCache, animationRenderer: MultiAnimationRenderer) {
@@ -902,6 +944,8 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
             titleCredibilityContent = .text(color: self.theme.chat.message.incoming.scamColor, string: self.strings.Message_FakeAccount.uppercased())
         case .scam:
             titleCredibilityContent = .text(color: self.theme.chat.message.incoming.scamColor, string: self.strings.Message_ScamAccount.uppercased())
+        case .spam:
+            titleCredibilityContent = .text(color: self.theme.chat.message.incoming.scamColor, string: self.strings.Chat_SpamBadge.uppercased())
         case let .emojiStatus(emojiStatus):
             titleCredibilityContent = .animation(content: .customEmoji(fileId: emojiStatus.fileId), size: CGSize(width: 32.0, height: 32.0), placeholderColor: self.theme.list.mediaPlaceholderColor, themeColor: self.theme.list.itemAccentColor, loopMode: .count(2))
         }
@@ -918,6 +962,8 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
             titleVerifiedContent = .text(color: self.theme.chat.message.incoming.scamColor, string: self.strings.Message_FakeAccount.uppercased())
         case .scam:
             titleVerifiedContent = .text(color: self.theme.chat.message.incoming.scamColor, string: self.strings.Message_ScamAccount.uppercased())
+        case .spam:
+            titleVerifiedContent = .text(color: self.theme.chat.message.incoming.scamColor, string: self.strings.Chat_SpamBadge.uppercased())
         case let .emojiStatus(emojiStatus):
             titleVerifiedContent = .animation(content: .customEmoji(fileId: emojiStatus.fileId), size: CGSize(width: 32.0, height: 32.0), placeholderColor: self.theme.list.mediaPlaceholderColor, themeColor: self.theme.list.itemAccentColor, loopMode: .count(2))
         }
@@ -1023,13 +1069,18 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
         var titleFrame: CGRect
         
         var titleInsets: UIEdgeInsets = .zero
+        var inlineLeftIconWidth: CGFloat = 0.0
         if case .emojiStatus = self.titleVerifiedIcon, verifiedIconWidth > 0.0 {
-            titleInsets.left = verifiedIconWidth
+            if let image = self.titleLeftIconNode.image {
+                inlineLeftIconWidth = image.size.width + 3.0
+            }
+            titleInsets.left = verifiedIconWidth + inlineLeftIconWidth
         }
         
         var titleSize = self.titleTextNode.updateLayout(size: CGSize(width: size.width - leftIconWidth - credibilityIconWidth - verifiedIconWidth - statusIconWidth - rightIconWidth - titleSideInset * 2.0, height: size.height), insets: titleInsets, animated: titleTransition.isAnimated)
         titleSize.width += credibilityIconWidth
         titleSize.width += verifiedIconWidth
+        titleSize.width += inlineLeftIconWidth
         if statusIconWidth > 0.0 {
             titleSize.width += statusIconWidth
             if credibilityIconWidth > 0.0 {
@@ -1067,7 +1118,8 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
         }
         
         if let image = self.titleLeftIconNode.image {
-            titleTransition.updateFrame(node: self.titleLeftIconNode, frame: CGRect(origin: CGPoint(x: -image.size.width - 3.0 - UIScreenPixel, y: 4.0), size: image.size))
+            let leftIconX: CGFloat = inlineLeftIconWidth > 0.0 ? verifiedIconWidth : -image.size.width - 3.0 - UIScreenPixel
+            titleTransition.updateFrame(node: self.titleLeftIconNode, frame: CGRect(origin: CGPoint(x: leftIconX, y: 4.0), size: image.size))
         }
         
         var nextIconX: CGFloat = titleFrame.width

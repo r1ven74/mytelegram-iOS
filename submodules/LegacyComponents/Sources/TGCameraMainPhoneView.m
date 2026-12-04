@@ -111,7 +111,8 @@
         _dismissingWheelCounter = 0;
         
         CGFloat shutterButtonWidth = 66.0f;
-        CGSize screenSize = TGScreenSize();
+        // The screen the camera is laid out for: TGScreenSize(), or iPhone Duo's band in a landscape window.
+        CGSize screenSize = frame.size;
         CGFloat widescreenWidth = MAX(screenSize.width, screenSize.height);
         if (widescreenWidth == 956.0f)
         {
@@ -314,7 +315,10 @@
         _doneButton.exclusiveTouch = true;
         _doneButton.hidden = true;
         _doneButton.titleLabel.font = TGMediumSystemFontOfSize(18);
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations" // legacy non-configuration UIButton: property is still honored
         _doneButton.contentEdgeInsets = UIEdgeInsetsMake(0, 0, 0, 20);
+        #pragma clang diagnostic pop
         [_doneButton setTitle:TGLocalized(@"Common.Done") forState:UIControlStateNormal];
         [_doneButton setTintColor:[TGCameraInterfaceAssets normalColor]];
         [_doneButton sizeToFit];

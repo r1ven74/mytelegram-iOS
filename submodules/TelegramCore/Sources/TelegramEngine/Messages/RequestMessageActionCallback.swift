@@ -1,7 +1,7 @@
 import Foundation
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 import MtProtoKit
 
 public enum MessageActionCallbackResult {
@@ -24,6 +24,10 @@ public enum MessageActionCallbackError {
 }
 
 func _internal_requestMessageActionCallbackPasswordCheck(account: Account, messageId: MessageId, isGame: Bool, data: MemoryBuffer?) -> Signal<Never, MessageActionCallbackError> {
+    if Namespaces.Message.allEphemeral.contains(messageId.namespace) {
+        return .fail(.generic)
+    }
+
     return account.postbox.loadedPeerWithId(messageId.peerId)
      |> castError(MessageActionCallbackError.self)
      |> take(1)
@@ -72,6 +76,54 @@ func _internal_requestMessageActionCallbackPasswordCheck(account: Account, messa
 }
 
 func _internal_requestMessageActionCallback(account: Account, messageId: MessageId, isGame :Bool, password: String?, data: MemoryBuffer?) -> Signal<MessageActionCallbackResult, MessageActionCallbackError> {
+    if Namespaces.Message.allEphemeral.contains(messageId.namespace) {
+        if isGame || password != nil {
+            return .fail(.generic)
+        }
+
+        return account.postbox.loadedPeerWithId(messageId.peerId)
+        |> castError(MessageActionCallbackError.self)
+        |> take(1)
+        |> mapToSignal { peer in
+            guard let inputPeer = apiInputPeer(peer) else {
+                return .single(.none)
+            }
+
+            var flags: Int32 = 0
+            var dataBuffer: Buffer?
+            if let data {
+                flags |= Int32(1 << 1)
+                dataBuffer = Buffer(data: data.makeData())
+            }
+
+            return account.network.request(Api.functions.ephemeral.getCallbackAnswer(flags: flags, peer: inputPeer, id: messageId.id, data: dataBuffer))
+            |> mapError { error -> MessageActionCallbackError in
+                if error.errorDescription.hasPrefix("FLOOD_WAIT") {
+                    return .limitExceeded
+                } else {
+                    return .generic
+                }
+            }
+            |> map { result -> MessageActionCallbackResult in
+                switch result {
+                case let .botCallbackAnswer(botCallbackAnswerData):
+                    let (flags, message, url) = (botCallbackAnswerData.flags, botCallbackAnswerData.message, botCallbackAnswerData.url)
+                    if let message = message {
+                        if (flags & (1 << 1)) != 0 {
+                            return .alert(message)
+                        } else {
+                            return .toast(message)
+                        }
+                    } else if let url = url {
+                        return .url(url)
+                    } else {
+                        return .none
+                    }
+                }
+            }
+        }
+    }
+
     return account.postbox.loadedPeerWithId(messageId.peerId)
     |> castError(MessageActionCallbackError.self)
     |> take(1)
@@ -101,7 +153,7 @@ func _internal_requestMessageActionCallback(account: Account, messageId: Message
                 }
                 |> mapToSignal { authData -> Signal<Api.InputCheckPasswordSRP?, MessageActionCallbackError> in
                     if let currentPasswordDerivation = authData.currentPasswordDerivation, let srpSessionData = authData.srpSessionData {
-                        guard let kdfResult = passwordKDF(encryptionProvider: account.network.encryptionProvider, password: password, derivation: currentPasswordDerivation, srpSessionData: srpSessionData) else {
+                        guard let kdfResult = passwordKDF(encryptionProvider: account.network.encryptionProvider, keychain: account.network.context.keychain, password: password, derivation: currentPasswordDerivation, srpSessionData: srpSessionData) else {
                             return .fail(.generic)
                         }
                         return .single(.inputCheckPasswordSRP(.init(srpId: kdfResult.id, A: Buffer(data: kdfResult.A), M1: Buffer(data: kdfResult.M1))))
@@ -315,7 +367,7 @@ func _internal_acceptMessageActionUrlAuth(account: Account, subject: MessageActi
                     if matchCode != nil {
                         msgFlags |= Int32(1 << 4)
                     }
-                    return account.network.request(Api.functions.messages.acceptUrlAuth(flags: msgFlags, peer: inputPeer, msgId: messageId.id, buttonId: buttonId, url: nil, matchCode: matchCode))
+                    return account.network.request(Api.functions.messages.acceptUrlAuth(flags: msgFlags, peer: inputPeer, msgId: messageId.id, buttonId: buttonId, url: nil, matchCode: matchCode, tonconnectSession: nil))
                     |> map(Optional.init)
                 } else {
                     return .single(nil)
@@ -323,7 +375,7 @@ func _internal_acceptMessageActionUrlAuth(account: Account, subject: MessageActi
             }
         case let .url(url, _):
             flags |= (1 << 2)
-            request = account.network.request(Api.functions.messages.acceptUrlAuth(flags: flags, peer: nil, msgId: nil, buttonId: nil, url: url, matchCode: matchCode))
+            request = account.network.request(Api.functions.messages.acceptUrlAuth(flags: flags, peer: nil, msgId: nil, buttonId: nil, url: url, matchCode: matchCode, tonconnectSession: nil))
             |> map(Optional.init)
     }
     

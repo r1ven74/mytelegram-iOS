@@ -93,15 +93,24 @@ public final class ListActionItemComponent: Component {
     
     public enum LeftIcon: Equatable {
         public final class Check: Equatable {
+            public enum Style {
+                case round
+                case rectangle
+                case tick
+            }
+            
+            public let style: Style
             public let isSelected: Bool
             public let isEnabled: Bool
             public let toggle: (() -> Void)?
             
             public init(
+                style: Style = .round,
                 isSelected: Bool,
                 isEnabled: Bool = true,
                 toggle: (() -> Void)?
             ) {
+                self.style = style
                 self.isSelected = isSelected
                 self.isEnabled = isEnabled
                 self.toggle = toggle
@@ -110,6 +119,9 @@ public final class ListActionItemComponent: Component {
             public static func ==(lhs: Check, rhs: Check) -> Bool {
                 if lhs === rhs {
                     return true
+                }
+                if lhs.style != rhs.style {
+                    return false
                 }
                 if lhs.isSelected != rhs.isSelected {
                     return false
@@ -177,6 +189,9 @@ public final class ListActionItemComponent: Component {
     public let titleAlignment: Alignment
     public let verticalAlignment: VerticalAlignment
     public let contentInsets: UIEdgeInsets
+    /// The title takes its own touches (controls inside it); off, they are the row's.
+    public let titleIsInteractive: Bool
+    public let separatorInset: CGFloat?
     public let leftIcon: LeftIcon?
     public let icon: Icon?
     public let accessory: Accessory?
@@ -185,6 +200,7 @@ public final class ListActionItemComponent: Component {
     public let highlighting: Highlighting
     public let updateIsHighlighted: ((UIView, Bool) -> Void)?
     public let tag: AnyObject?
+    public let accessibility: ComponentAccessibility?
     
     public init(
         theme: PresentationTheme,
@@ -194,6 +210,8 @@ public final class ListActionItemComponent: Component {
         titleAlignment: Alignment = .default,
         verticalAlignment: VerticalAlignment = .default,
         contentInsets: UIEdgeInsets = UIEdgeInsets(top: 12.0, left: 0.0, bottom: 12.0, right: 0.0),
+        titleIsInteractive: Bool = false,
+        separatorInset: CGFloat? = nil,
         leftIcon: LeftIcon? = nil,
         icon: Icon? = nil,
         accessory: Accessory? = .arrow,
@@ -201,7 +219,8 @@ public final class ListActionItemComponent: Component {
         action: ((UIView) -> Void)?,
         highlighting: Highlighting = .default,
         updateIsHighlighted: ((UIView, Bool) -> Void)? = nil,
-        tag: AnyObject? = nil
+        tag: AnyObject? = nil,
+        accessibility: ComponentAccessibility? = nil
     ) {
         self.theme = theme
         self.style = style
@@ -210,6 +229,8 @@ public final class ListActionItemComponent: Component {
         self.titleAlignment = titleAlignment
         self.verticalAlignment = verticalAlignment
         self.contentInsets = contentInsets
+        self.titleIsInteractive = titleIsInteractive
+        self.separatorInset = separatorInset
         self.leftIcon = leftIcon
         self.icon = icon
         self.accessory = accessory
@@ -218,6 +239,7 @@ public final class ListActionItemComponent: Component {
         self.highlighting = highlighting
         self.updateIsHighlighted = updateIsHighlighted
         self.tag = tag
+        self.accessibility = accessibility
     }
     
     public static func ==(lhs: ListActionItemComponent, rhs: ListActionItemComponent) -> Bool {
@@ -239,7 +261,13 @@ public final class ListActionItemComponent: Component {
         if lhs.verticalAlignment != rhs.verticalAlignment {
             return false
         }
+        if lhs.titleIsInteractive != rhs.titleIsInteractive {
+            return false
+        }
         if lhs.contentInsets != rhs.contentInsets {
+            return false
+        }
+        if lhs.separatorInset != rhs.separatorInset {
             return false
         }
         if lhs.leftIcon != rhs.leftIcon {
@@ -263,12 +291,15 @@ public final class ListActionItemComponent: Component {
         if lhs.tag !== rhs.tag {
             return false
         }
+        if lhs.accessibility != rhs.accessibility {
+            return false
+        }
         return true
     }
     
     private final class CheckView: HighlightTrackingButton {
         private var checkLayer: CheckLayer?
-        private var theme: PresentationTheme?
+        private var theme: CheckNodeTheme?
         
         var action: (() -> Void)?
         
@@ -318,20 +349,20 @@ public final class ListActionItemComponent: Component {
             self.action?()
         }
         
-        func update(size: CGSize, theme: PresentationTheme, isSelected: Bool, transition: ComponentTransition) {
+        func update(size: CGSize, theme: CheckNodeTheme, isSelected: Bool, style: ListActionItemComponent.LeftIcon.Check.Style, transition: ComponentTransition) {
             let checkLayer: CheckLayer
             if let current = self.checkLayer {
                 checkLayer = current
             } else {
-                checkLayer = CheckLayer(theme: CheckNodeTheme(theme: theme, style: .plain), content: .check(isRectangle: false))
+                checkLayer = CheckLayer(theme: theme, content: .check(isRectangle: style == .rectangle))
                 self.checkLayer = checkLayer
                 self.layer.addSublayer(checkLayer)
             }
             
-            if self.theme !== theme {
+            if self.theme != theme {
                 self.theme = theme
                 
-                checkLayer.theme = CheckNodeTheme(theme: theme, style: .plain)
+                checkLayer.theme = theme
             }
             
             checkLayer.frame = CGRect(origin: CGPoint(), size: size)
@@ -434,6 +465,196 @@ public final class ListActionItemComponent: Component {
             action(self)
         }
         
+        /// What activating the row does: the same call a tap on it makes. A switch row flips its switch through the
+        /// switch's own callback.
+        override public func accessibilityActivate() -> Bool {
+            guard let component = self.component else {
+                return false
+            }
+            if case let .toggle(toggle) = component.accessory {
+                if !toggle.isInteractive || !toggle.isEnabled {
+                    return false
+                }
+                if let action = toggle.action {
+                    action(!toggle.isOn)
+                } else if let action = component.action {
+                    action(self)
+                } else {
+                    return false
+                }
+                return true
+            }
+            if let action = component.action {
+                action(self)
+                return true
+            }
+            if case let .check(check) = component.leftIcon, let toggle = check.toggle, check.isEnabled {
+                toggle()
+                return true
+            }
+            return false
+        }
+        
+        /// What the row is to VoiceOver, worked out from the component and the shown subviews. It is computed only when an
+        /// accessibility client asks (the getters below) and kept until the next `update`, so a sighted user's updates do
+        /// no accessibility work.
+        private struct ResolvedAccessibility {
+            /// `nil`: the row holds controls that must stay reachable, and its tree is left to VoiceOver as it is.
+            var description: ComponentAccessibility?
+            var traits: UIAccessibilityTraits
+            var customActions: [UIAccessibilityCustomAction]?
+        }
+        private var resolvedAccessibilityCache: ResolvedAccessibility?
+        
+        private var resolvedAccessibility: ResolvedAccessibility? {
+            if let resolvedAccessibilityCache = self.resolvedAccessibilityCache {
+                return resolvedAccessibilityCache
+            }
+            guard let component = self.component else {
+                return nil
+            }
+            let resolved = self.resolveAccessibility(component: component)
+            self.resolvedAccessibilityCache = resolved
+            return resolved
+        }
+        
+        private func resolveAccessibility(component: ListActionItemComponent) -> ResolvedAccessibility {
+            var isInteractive = false
+            if let icon = component.icon, icon.allowUserInteraction {
+                isInteractive = true
+            }
+            if case let .custom(customAccessory) = component.accessory, customAccessory.isInteractive {
+                isInteractive = true
+            }
+            if case let .custom(_, allowsInteraction) = component.leftIcon, allowsInteraction {
+                isInteractive = true
+            }
+            
+            if isInteractive && component.accessibility == nil {
+                return ResolvedAccessibility(description: nil, traits: [], customActions: nil)
+            }
+            let title = self.title.view?.accessibilityDisplayedContent()
+            let iconContent = self.icon?.view?.accessibilityDisplayedContent()
+            if component.accessibility == nil && (title?.hasInteractiveContent == true || iconContent?.hasInteractiveContent == true) {
+                return ResolvedAccessibility(description: nil, traits: [], customActions: nil)
+            }
+            
+            var accessibility = component.accessibility ?? ComponentAccessibility()
+            var traits: UIAccessibilityTraits = []
+            if !accessibility.isHidden {
+                if accessibility.label == nil {
+                    let texts = title?.texts ?? []
+                    accessibility.label = texts.isEmpty ? nil : texts.joined(separator: ", ")
+                }
+                if case let .toggle(toggle) = component.accessory, toggle.style != .lock {
+                    let defaults = ComponentAccessibility.toggleDefaults(isOn: toggle.isOn)
+                    if accessibility.value == nil {
+                        accessibility.value = defaults.value
+                    }
+                    traits = defaults.traits
+                    if !toggle.isInteractive || !toggle.isEnabled {
+                        traits.formUnion(.notEnabled)
+                    }
+                } else {
+                    if accessibility.value == nil, let texts = iconContent?.texts, !texts.isEmpty {
+                        accessibility.value = texts.joined(separator: ", ")
+                    }
+                    // A non-interactive custom accessory (an amount, a status) is shown text too: read it as the value.
+                    if accessibility.value == nil, case .custom = component.accessory, !accessibilityIsInsideViewElementsSubtree(self), let texts = self.customAccessoryView?.view?.accessibilityDisplayedContent().texts, !texts.isEmpty {
+                        accessibility.value = texts.joined(separator: ", ")
+                    }
+                    if component.action != nil {
+                        traits = .button
+                    } else {
+                        traits = .staticText
+                    }
+                }
+                if case let .check(check) = component.leftIcon, check.isSelected {
+                    traits.formUnion(.selected)
+                }
+                if accessibility.label == nil {
+                    // Nothing to announce: the row stays out of the accessibility tree rather than being an empty element.
+                    return ResolvedAccessibility(description: nil, traits: [], customActions: nil)
+                }
+            }
+            traits.formUnion(accessibility.traits)
+            
+            var customActions: [UIAccessibilityCustomAction]?
+            if !accessibility.isHidden && !component.contextOptions.isEmpty {
+                customActions = component.contextOptions.map { option in
+                    return UIAccessibilityCustomAction(name: option.title, actionHandler: { _ in
+                        option.action()
+                        return true
+                    })
+                }
+            }
+            return ResolvedAccessibility(description: accessibility, traits: traits, customActions: customActions)
+        }
+        
+        override public var isAccessibilityElement: Bool {
+            get {
+                guard let description = self.resolvedAccessibility?.description else {
+                    return false
+                }
+                return !description.isHidden
+            } set(value) {
+            }
+        }
+        
+        override public var accessibilityElementsHidden: Bool {
+            get {
+                return self.resolvedAccessibility?.description?.isHidden ?? false
+            } set(value) {
+            }
+        }
+        
+        override public var accessibilityLabel: String? {
+            get {
+                guard let description = self.resolvedAccessibility?.description, !description.isHidden else {
+                    return nil
+                }
+                return description.label
+            } set(value) {
+            }
+        }
+        
+        override public var accessibilityValue: String? {
+            get {
+                guard let description = self.resolvedAccessibility?.description, !description.isHidden else {
+                    return nil
+                }
+                return description.value
+            } set(value) {
+            }
+        }
+        
+        override public var accessibilityHint: String? {
+            get {
+                guard let description = self.resolvedAccessibility?.description, !description.isHidden else {
+                    return nil
+                }
+                return description.hint
+            } set(value) {
+            }
+        }
+        
+        override public var accessibilityTraits: UIAccessibilityTraits {
+            get {
+                guard let resolved = self.resolvedAccessibility, resolved.description != nil else {
+                    return super.accessibilityTraits
+                }
+                return resolved.traits
+            } set(value) {
+            }
+        }
+        
+        override public var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+            get {
+                return self.resolvedAccessibility?.customActions
+            } set(value) {
+            }
+        }
+        
         override public func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
             guard let result = super.hitTest(point, with: event) else {
                 return nil
@@ -508,6 +729,8 @@ public final class ListActionItemComponent: Component {
                 case .custom:
                     contentLeftInset += 46.0
                 }
+            } else {
+                contentLeftInset += component.contentInsets.left
             }
 
             let titleSize = self.title.update(
@@ -618,18 +841,29 @@ public final class ListActionItemComponent: Component {
                     leftCheckView.isUserInteractionEnabled = check.toggle != nil
                     leftCheckView.alpha = check.isEnabled ? 1.0 : 0.3
                     
-                    let checkSize = CGSize(width: 22.0, height: 22.0)
-                    let checkFrame = CGRect(origin: CGPoint(x: floor((contentLeftInset - checkSize.width) * 0.5), y: floor((contentHeight - checkSize.height) * 0.5)), size: checkSize)
-                    
+                    let checkSize: CGSize
+                    let checkY: CGFloat
+                    let checkTheme: CheckNodeTheme
+                    switch check.style {
+                    case .tick:
+                        checkSize = CGSize(width: 33.0, height: 33.0)
+                        checkY = component.contentInsets.top - 7.0
+                        checkTheme = CheckNodeTheme(backgroundColor: .clear, strokeColor: component.theme.list.itemCheckColors.fillColor, borderColor: .clear, overlayBorder: false, hasInset: false, hasShadow: false, checkmarkLineWidth: 2.25)
+                    default:
+                        checkSize = CGSize(width: 22.0, height: 22.0)
+                        checkY = floor((contentHeight - checkSize.height) * 0.5)
+                        checkTheme = CheckNodeTheme(theme: component.theme, style: .plain)
+                    }
+                    let checkFrame = CGRect(origin: CGPoint(x: floor((contentLeftInset - checkSize.width) * 0.5), y: checkY), size: checkSize)
                     if animateIn {
                         leftCheckView.frame = CGRect(origin: CGPoint(x: -checkSize.width, y: self.bounds.height == 0.0 ? checkFrame.minY : floor((self.bounds.height - checkSize.height) * 0.5)), size: checkFrame.size)
                         transition.setPosition(view: leftCheckView, position: checkFrame.center)
                         transition.setBounds(view: leftCheckView, bounds: CGRect(origin: CGPoint(), size: checkFrame.size))
-                        leftCheckView.update(size: checkFrame.size, theme: component.theme, isSelected: check.isSelected, transition: .immediate)
+                        leftCheckView.update(size: checkFrame.size, theme: checkTheme, isSelected: check.isSelected, style: check.style, transition: .immediate)
                     } else {
                         transition.setPosition(view: leftCheckView, position: checkFrame.center)
                         transition.setBounds(view: leftCheckView, bounds: CGRect(origin: CGPoint(), size: checkFrame.size))
-                        leftCheckView.update(size: checkFrame.size, theme: component.theme, isSelected: check.isSelected, transition: transition)
+                        leftCheckView.update(size: checkFrame.size, theme: checkTheme, isSelected: check.isSelected, style: check.style, transition: transition)
                     }
                 case let .custom(customLeftIcon, adjustLeftInset):
                     var resetLeftIcon = false
@@ -716,7 +950,8 @@ public final class ListActionItemComponent: Component {
                 }
             }
             
-            if case .arrow = component.accessory {
+            switch component.accessory {
+            case .arrow:
                 let arrowView: UIImageView
                 var arrowTransition = transition
                 if let current = self.arrowView {
@@ -735,14 +970,7 @@ public final class ListActionItemComponent: Component {
                     let arrowFrame = CGRect(origin: CGPoint(x: availableSize.width - 7.0 - image.size.width, y: floor((contentHeight - image.size.height) * 0.5)), size: image.size)
                     arrowTransition.setFrame(view: arrowView, frame: arrowFrame)
                 }
-            } else {
-                if let arrowView = self.arrowView {
-                    self.arrowView = nil
-                    arrowView.removeFromSuperview()
-                }
-            }
-            
-            if case .expandArrows = component.accessory {
+            case .expandArrows:
                 let arrowView: UIImageView
                 var arrowTransition = transition
                 if let current = self.arrowView {
@@ -761,7 +989,7 @@ public final class ListActionItemComponent: Component {
                     let arrowFrame = CGRect(origin: CGPoint(x: availableSize.width - 16.0 - image.size.width, y: floor((contentHeight - image.size.height) * 0.5)), size: image.size)
                     arrowTransition.setFrame(view: arrowView, frame: arrowFrame)
                 }
-            } else {
+            default:
                 if let arrowView = self.arrowView {
                     self.arrowView = nil
                     arrowView.removeFromSuperview()
@@ -985,13 +1213,13 @@ public final class ListActionItemComponent: Component {
             let titleFrame = CGRect(origin: CGPoint(x: contentLeftInset, y: titleY), size: titleSize)
             if let titleView = self.title.view {
                 if titleView.superview == nil {
-                    titleView.isUserInteractionEnabled = false
                     self.button.addSubview(titleView)
                 }
+                titleView.isUserInteractionEnabled = component.titleIsInteractive
                 transition.setFrame(view: titleView, frame: titleFrame)
             }
             
-            self.separatorInset = originalContentLeftInset
+            self.separatorInset = component.separatorInset ?? originalContentLeftInset
             
             if let backgroundComponent = component.background {
                 var backgroundTransition = transition
@@ -1034,6 +1262,9 @@ public final class ListActionItemComponent: Component {
             self.container.update(size: size, contextOptions: component.contextOptions, transition: transition)
             transition.setFrame(view: self.container, frame: CGRect(origin: CGPoint(), size: size))
             transition.setFrame(view: self.button, frame: CGRect(origin: CGPoint(), size: size))
+            
+            // The accessibility description is recomputed from the new state when next asked for.
+            self.resolvedAccessibilityCache = nil
             
             return size
         }

@@ -1,5 +1,5 @@
 import Foundation
-import TelegramApi
+internal import TelegramApi
 import Postbox
 import SwiftSignalKit
 
@@ -8,13 +8,7 @@ public enum StandaloneUploadMediaError {
     case generic
 }
 
-public struct StandaloneUploadSecretFile {
-    let file: Api.InputEncryptedFile
-    let size: Int32
-    let key: SecretFileEncryptionKey
-}
-
-public enum StandaloneUploadMediaThumbnailResult {
+enum StandaloneUploadMediaThumbnailResult {
     case pending
     case file(Api.InputFile)
     case none

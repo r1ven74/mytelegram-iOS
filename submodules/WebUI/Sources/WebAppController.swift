@@ -3,7 +3,6 @@ import UIKit
 @preconcurrency import WebKit
 import Display
 import AsyncDisplayKit
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import ComponentFlow
@@ -18,7 +17,7 @@ import PhotoResources
 import MediaResources
 import LegacyComponents
 import UrlHandling
-import MoreButtonNode
+import MoreHeaderButton
 import BotPaymentsUI
 import PromptUI
 import PhoneNumberFormat
@@ -66,8 +65,8 @@ public struct WebAppParameters {
     }
     
     let source: Source
-    let peerId: PeerId
-    let botId: PeerId
+    let peerId: EnginePeer.Id
+    let botId: EnginePeer.Id
     let botName: String
     let botVerified: Bool
     let botAddress: String
@@ -80,12 +79,14 @@ public struct WebAppParameters {
     let forceHasSettings: Bool
     let fullSize: Bool
     let isFullscreen: Bool
+    let sameOrigin: Bool
     let appSettings: BotAppSettings?
+    let isOnramp: Bool
     
     public init(
         source: Source,
-        peerId: PeerId,
-        botId: PeerId,
+        peerId: EnginePeer.Id,
+        botId: EnginePeer.Id,
         botName: String,
         botVerified: Bool,
         botAddress: String,
@@ -98,7 +99,9 @@ public struct WebAppParameters {
         forceHasSettings: Bool,
         fullSize: Bool,
         isFullscreen: Bool = false,
-        appSettings: BotAppSettings? = nil
+        sameOrigin: Bool = false,
+        appSettings: BotAppSettings? = nil,
+        isOnramp: Bool = false
     ) {
         self.source = source
         self.peerId = peerId
@@ -115,7 +118,9 @@ public struct WebAppParameters {
         self.forceHasSettings = forceHasSettings
         self.fullSize = fullSize || isFullscreen
         self.isFullscreen = isFullscreen
+        self.sameOrigin = sameOrigin
         self.appSettings = appSettings
+        self.isOnramp = isOnramp
     }
 }
 
@@ -186,6 +191,12 @@ private let registeredProtocols: Void = {
 }()
 #endif
 
+// A single shared probe used only to read authorization state. The iOS 14 replacements for
+// `CLLocationManager.authorizationStatus()` are instance properties, and allocating a manager
+// per subscription (on whichever queue happened to subscribe) is both wasteful and at odds
+// with CLLocationManager's threading guidance, so keep exactly one.
+private let sharedLocationAuthorizationManager = CLLocationManager()
+
 public final class WebAppController: ViewController, AttachmentContainable {
     public var requestAttachmentMenuExpansion: () -> Void = { }
     public var updateNavigationStack: (@escaping ([AttachmentContainable]) -> ([AttachmentContainable], AttachmentMediaPickerContext?)) -> Void = { _ in }
@@ -211,6 +222,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
         private var placeholderIcon: (UIImage, Bool)?
         private var placeholderNode: ShimmerEffectNode?
         private var fullscreenControls: ComponentView<Empty>?
+        private var sideColumnBackButton: ComponentView<Empty>?
             
         fileprivate let loadingProgressPromise = Promise<CGFloat?>(nil)
         
@@ -241,6 +253,19 @@ public final class WebAppController: ViewController, AttachmentContainable {
         
         private var iconDisposable: Disposable?
         fileprivate var icon: UIImage?
+        
+        private var mediaAccessDisposable: Disposable?
+        /// The camera / microphone statuses the mini app last knew: a difference is reported as `media_access_changed`.
+        private var mediaAccessStatuses: WebAppMediaAccessStatuses?
+        /// A `web_app_request_media_access` is waiting for the user: its own event reports the outcome, not
+        /// `media_access_changed`.
+        private var isRequestingMediaAccess = false
+        /// Our camera / microphone alert is on screen, for either a request event or a `getUserMedia` call.
+        private var isMediaAccessAlertPresented = false
+
+        private var botVerificationIconDisposable: Disposable?
+        /// The bot's third-party verification icon, shown left of its name in the header and the fullscreen controls.
+        private var botVerificationIconFileId: Int64?
         
         private var lastExpansionTimestamp: Double?
         
@@ -344,7 +369,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                     return .single(nil)
                 }
                 |> mapToSignal { bot -> Signal<(FileMediaReference, Bool)?, NoError> in
-                    if let bot = bot, let peerReference = PeerReference(bot.peer._asPeer()) {
+                    if let bot = bot, let peerReference = PeerReference(bot.peer) {
                         var imageFile: TelegramMediaFile?
                         var isPlaceholder = false
                         if let file = bot.icons[.placeholder] {
@@ -399,7 +424,8 @@ public final class WebAppController: ViewController, AttachmentContainable {
                             if let strongSelf = self {
                                 let imageSize: CGSize
                                 if isPlaceholder, let (layout, _) = strongSelf.validLayout {
-                                    let minSize = min(layout.size.width, layout.size.height)
+                                    let (stripLeft, stripRight) = strongSelf.pageStripInsets(layout: layout)
+                                    let minSize = min(layout.size.width - stripLeft - stripRight, layout.size.height)
                                     imageSize = CGSize(width: minSize, height: minSize * 2.0)
                                 } else {
                                     imageSize = CGSize(width: 78.0, height: 78.0)
@@ -448,10 +474,33 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 }
                 self.icon = icon
             })
+            
+            self.botVerificationIconDisposable = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: controller.botId))
+            |> deliverOnMainQueue).start(next: { [weak self] peer in
+                guard let self, let verificationIconFileId = peer?.verificationIconFileId else {
+                    return
+                }
+                self.botVerificationIconFileId = verificationIconFileId
+                self.controller?.titleView?.title.verificationIconFileId = verificationIconFileId
+                if let (layout, navigationBarHeight) = self.validLayout {
+                    self.containerLayoutUpdated(layout, navigationBarHeight: navigationBarHeight, transition: .immediate)
+                }
+            })
+
+            // The app becoming active again covers a change made in the system's settings or prompt.
+            self.mediaAccessDisposable = (combineLatest(
+                webAppPermissionsState(context: context, peerId: controller.botId),
+                context.sharedContext.applicationBindings.applicationIsActive
+            )
+            |> deliverOnMainQueue).start(next: { [weak self] state, _ in
+                self?.updateMediaAccessStatuses(currentWebAppMediaAccessStatuses(state: state), notify: true)
+            })
         }
-        
+
         deinit {
+            self.mediaAccessDisposable?.dispose()
             self.iconDisposable?.dispose()
+            self.botVerificationIconDisposable?.dispose()
             self.placeholderDisposable.dispose()
             self.keepAliveDisposable?.dispose()
             self.paymentDisposable?.dispose()
@@ -470,6 +519,10 @@ public final class WebAppController: ViewController, AttachmentContainable {
             super.didLoad()
             
             self.setupWebView()
+            if let pendingExternalUrl = self.controller?.pendingExternalUrl {
+                self.controller?.pendingExternalUrl = nil
+                self.loadExternal(url: pendingExternalUrl)
+            }
             
             guard let webView = self.webView else {
                 return
@@ -516,9 +569,22 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 return
             }
             #endif*/
+
+            if self.controller?.sameOrigin == true {
+                self.webView?.bindTrustedOrigin(from: url)
+            } else {
+                self.webView?.setupEventProxySource()
+            }
             self.webView?.load(URLRequest(url: url))
         }
         
+        fileprivate func loadExternal(url: String) {
+            guard let parsedUrl = URL(string: url) else {
+                return
+            }
+            self.load(url: parsedUrl)
+        }
+
         func setupWebView() {
             guard let controller = self.controller else {
                 return
@@ -550,6 +616,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                         }
                         if let parsedUrl = URL(string: result.url) {
                             strongSelf.queryId = result.queryId
+                            strongSelf.controller?.sameOrigin = result.flags.contains(.sameOrigin)
                             strongSelf.load(url: parsedUrl)
                         }
                     })
@@ -569,7 +636,8 @@ public final class WebAppController: ViewController, AttachmentContainable {
                                 guard let self, let parsedUrl = URL(string: result.url) else {
                                     return
                                 }
-                                self.controller?.titleView?.title = WebAppTitle(title: botApp.title, counter: self.presentationData.strings.WebApp_Miniapp, isVerified: controller.botVerified)
+                                self.controller?.titleView?.title = WebAppTitle(title: botApp.title, counter: self.presentationData.strings.WebApp_Miniapp, isVerified: controller.botVerified, verificationIconFileId: self.botVerificationIconFileId)
+                                self.controller?.sameOrigin = result.flags.contains(.sameOrigin)
                                 self.load(url: parsedUrl)
                             })
                         })
@@ -580,6 +648,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                                 return
                             }
                             strongSelf.queryId = result.queryId
+                            strongSelf.controller?.sameOrigin = result.flags.contains(.sameOrigin)
                             strongSelf.load(url: parsedUrl)
                                                         
                             if let keepAliveSignal = result.keepAliveSignal {
@@ -678,7 +747,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
         @available(iOS 14.5, *)
         func downloadDidFinish(_ download: WKDownload) {
             if let (path, fileName) = self.downloadArguments {
-                let tempFile = TempBox.shared.file(path: path, fileName: fileName)
+                let tempFile = EngineTempBox.shared.file(path: path, fileName: fileName)
                 let url = URL(fileURLWithPath: tempFile.path)
                 
                 if fileName.hasSuffix(".pkpass") {
@@ -761,9 +830,23 @@ public final class WebAppController: ViewController, AttachmentContainable {
         func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
             if self.controller?.isVerifyAgeBot == true && type == .camera {
                 decisionHandler(.grant)
-            } else {
-                decisionHandler(.prompt)
+                return
             }
+            let kind: WebAppMediaPermissionKind
+            switch type {
+            case .camera:
+                kind = .camera
+            case .microphone:
+                kind = .microphone
+            case .cameraAndMicrophone:
+                kind = .cameraAndMicrophone
+            @unknown default:
+                decisionHandler(.deny)
+                return
+            }
+            self.requestMediaCaptureAccess(kind: kind, completion: { granted in
+                decisionHandler(granted ? .grant : .deny)
+            })
         }
                 
         func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
@@ -854,7 +937,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
         private func updateNavigationBarAlpha(transition: ContainedViewLayoutTransition) {
             let contentOffset = self.webView?.scrollView.contentOffset.y ?? 0.0
             let backgroundAlpha = min(30.0, contentOffset) / 30.0
-            self.controller?.navigationBar?.updateBackgroundAlpha(backgroundAlpha, transition: transition)
+            self.controller?.navigationBar?.setBackdropAlpha(backgroundAlpha, transition: transition)
         }
         
         private var targetContentOffset: CGPoint?
@@ -869,6 +952,19 @@ public final class WebAppController: ViewController, AttachmentContainable {
             if let (layout, navigationBarHeight) = self.validLayout {
                 self.containerLayoutUpdated(layout, navigationBarHeight: navigationBarHeight, transition: .immediate)
             }
+        }
+        
+        /// iPhone Duo: in the sheet the page keeps to the band beside a side strip, where the navigation bar's
+        /// back/close and more buttons stand (most pages ignore the safe area we report); the background spans
+        /// the strip. Full screen fills the screen beside the strip. Zero without a strip.
+        private func pageStripInsets(layout: ContainerViewLayout) -> (left: CGFloat, right: CGFloat) {
+            if self.controller?.isFullscreen ?? false {
+                return (0.0, 0.0)
+            }
+            return (
+                layout.sideStrip(edge: .left) != nil ? layout.safeInsets.left : 0.0,
+                layout.sideStrip(edge: .right) != nil ? layout.safeInsets.right : 0.0
+            )
         }
         
         private var updateWebViewWhenStable = false
@@ -903,6 +999,9 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 }
                 let controlsMargin: CGFloat = 8.0
                 let componentTransition: ComponentTransition = added ? .immediate : ComponentTransition(transition)
+                // iPhone Duo: the back/close button goes in the side strip, where a screen's own back button belongs;
+                // the row keeps minimize and more. Nil without a strip.
+                let sideColumnFrame = layout.sideColumnNavigationButtonFrame
                 let controlsSize = fullscreenControls.update(
                     transition: componentTransition,
                     component: AnyComponent(
@@ -911,9 +1010,11 @@ public final class WebAppController: ViewController, AttachmentContainable {
                             strings: self.presentationData.strings,
                             title: controller.botName,
                             isVerified: controller.botVerified,
-                            insets: UIEdgeInsets(top: 0.0, left: layout.safeInsets.left, bottom: 0.0, right: layout.safeInsets.right),
+                            verificationIconFileId: self.botVerificationIconFileId,
+                            insets: UIEdgeInsets(top: 0.0, left: layout.safeInsets.left, bottom: 0.0, right: layout.safeInsets.right + layout.navigationBarTrailingButtonsInset),
                             statusBarStyle: self.fullScreenStatusBarStyle,
                             hasBack: self.hasBackButton,
+                            showsBackButton: sideColumnFrame == nil,
                             backPressed: { [weak self] in
                                 guard let self else {
                                     return
@@ -941,18 +1042,68 @@ public final class WebAppController: ViewController, AttachmentContainable {
                     if view.superview == nil {
                         self.view.addSubview(view)
                     }
-                    transition.updateFrame(view: view, frame: CGRect(origin: CGPoint(x: 0.0, y: (layout.statusBarHeight ?? 0.0) + controlsMargin), size: controlsSize))
+                    // iPhone Duo unfolded portrait: the controls sit beside the status island, the right ones clear of it.
+                    transition.updateFrame(view: view, frame: CGRect(origin: CGPoint(x: 0.0, y: (layout.navigationBarStatusBarHeight ?? 0.0) + controlsMargin), size: controlsSize))
                     if added {
                         view.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.25)
                     }
                 }
+                if let sideColumnFrame {
+                    let sideColumnBackButton: ComponentView<Empty>
+                    var sideColumnTransition = componentTransition
+                    if let current = self.sideColumnBackButton {
+                        sideColumnBackButton = current
+                    } else {
+                        sideColumnBackButton = ComponentView<Empty>()
+                        self.sideColumnBackButton = sideColumnBackButton
+                        sideColumnTransition = .immediate
+                    }
+                    let buttonSize = sideColumnBackButton.update(
+                        transition: sideColumnTransition,
+                        component: AnyComponent(GlassBarButtonComponent(
+                            size: CGSize(width: 44.0, height: 44.0),
+                            backgroundColor: nil,
+                            isDark: self.presentationData.theme.overallDarkAppearance,
+                            state: .glass,
+                            component: AnyComponentWithIdentity(id: self.hasBackButton ? "back" : "close", component: AnyComponent(
+                                BundleIconComponent(name: self.hasBackButton ? "Navigation/Back" : "Navigation/Close", tintColor: self.presentationData.theme.chat.inputPanel.panelControlColor)
+                            )),
+                            action: { [weak self] _ in
+                                self?.controller?.cancelPressed()
+                            }
+                        )),
+                        environment: {},
+                        containerSize: CGSize(width: 44.0, height: 44.0)
+                    )
+                    if let view = sideColumnBackButton.view {
+                        if view.superview == nil {
+                            self.view.addSubview(view)
+                            view.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.25)
+                        }
+                        sideColumnTransition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: sideColumnFrame.midX - buttonSize.width / 2.0, y: sideColumnFrame.midY - buttonSize.height / 2.0), size: buttonSize))
+                    }
+                } else if let sideColumnBackButton = self.sideColumnBackButton {
+                    self.sideColumnBackButton = nil
+                    sideColumnBackButton.view?.removeFromSuperview()
+                }
+                
                 contentTopInset = controlsSize.height + controlsMargin * 2.0
+                if let island = layout.topBarStatusIsland {
+                    // The page's content starts below both the controls and the island beside them.
+                    contentTopInset = max(contentTopInset, island.height - (layout.navigationBarStatusBarHeight ?? 0.0))
+                }
             } else if let fullscreenControls = self.fullscreenControls {
+                if let sideColumnBackButton = self.sideColumnBackButton {
+                    self.sideColumnBackButton = nil
+                    sideColumnBackButton.view?.removeFromSuperview()
+                }
                 self.fullscreenControls = nil
                 fullscreenControls.view?.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.25, removeOnCompletion: false, completion: { _ in
                     fullscreenControls.view?.removeFromSuperview()
                 })
             }
+            
+            let (stripLeft, stripRight) = self.pageStripInsets(layout: layout)
             
             if let webView = self.webView {
                 let inputHeight = self.validLayout?.0.inputHeight ?? 0.0
@@ -968,7 +1119,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 
                 let topInset: CGFloat = controller.isFullscreen ? 0.0 : navigationBarHeight
                 
-                let webViewFrame = CGRect(origin: CGPoint(x: 0.0, y: topInset), size: CGSize(width: layout.size.width, height: max(1.0, layout.size.height - topInset - frameBottomInset)))
+                let webViewFrame = CGRect(origin: CGPoint(x: stripLeft, y: topInset), size: CGSize(width: layout.size.width - stripLeft - stripRight, height: max(1.0, layout.size.height - topInset - frameBottomInset)))
                 if !webView.frame.width.isZero && webView.frame != webViewFrame {
                     self.updateWebViewWhenStable = true
                 }
@@ -986,7 +1137,11 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 }
                 
                 if previousLayout != nil && (previousLayout?.inputHeight ?? 0.0).isZero, let inputHeight = layout.inputHeight, inputHeight > 44.0, transition.isAnimated {
-                    Queue.mainQueue().after(0.4, {
+                    Queue.mainQueue().after(0.4, { [weak self] in
+                        guard let self else {
+                            return
+                        }
+
                         if let inputHeight = self.validLayout?.0.inputHeight, inputHeight > 44.0 {
                             webView.scrollToActiveElement(layout: layout, completion: { [weak self] contentOffset in
                                 let _ = self
@@ -1015,15 +1170,16 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 
                 var customInsets: UIEdgeInsets = .zero
                 if controller.isFullscreen {
-                    customInsets.top = layout.statusBarHeight ?? 0.0
+                    // The status height the controls sit under (compact beside iPhone Duo's status island).
+                    customInsets.top = layout.navigationBarStatusBarHeight ?? 0.0
                 }
                 if layout.intrinsicInsets.bottom > 44.0 || (layout.inputHeight ?? 0.0) > 0.0 {
                     customInsets.bottom = 0.0
                 } else {
                     customInsets.bottom = layout.intrinsicInsets.bottom
                 }
-                customInsets.left = layout.safeInsets.left
-                customInsets.right = layout.safeInsets.left
+                customInsets.left = layout.safeInsets.left - stripLeft
+                customInsets.right = layout.safeInsets.right - stripRight
                 webView.customInsets = customInsets
                 
                 if let controller = self.controller {
@@ -1059,7 +1215,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 } else {
                     placeholderY = floorToScreenPixels((height - placeholderSize.height) / 2.0)
                 }
-                let placeholderFrame =  CGRect(origin: CGPoint(x: floorToScreenPixels((layout.size.width - placeholderSize.width) / 2.0), y: placeholderY), size: placeholderSize)
+                let placeholderFrame =  CGRect(origin: CGPoint(x: stripLeft + floorToScreenPixels((layout.size.width - stripLeft - stripRight - placeholderSize.width) / 2.0), y: placeholderY), size: placeholderSize)
                 transition.updateFrame(node: placeholderNode, frame: placeholderFrame)
                 placeholderNode.updateAbsoluteRect(placeholderFrame, within: layout.size)
             }
@@ -1092,7 +1248,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
             guard let controller = self.controller else {
                 return
             }
-            guard message.frameInfo.isMainFrame else {
+            guard self.webView?.isTrustedMainFrameMessage(message) == true else {
                 return
             }
             guard let body = message.body as? [String: Any] else {
@@ -1240,8 +1396,9 @@ public final class WebAppController: ViewController, AttachmentContainable {
             case "web_app_open_tg_link":
                 if let json = json, let path = json["path_full"] as? String {
                     let forceRequest = json["force_request"] as? Bool ?? false
-                    controller.openUrl("https://t.me\(path)", false, forceRequest, {
-                    })
+                    if let url = makeWebAppTelegramLink(pathFull: path) {
+                        controller.openUrl(url, false, forceRequest, {})
+                    }
                 }
             case "web_app_open_invoice":
                 if let json = json, let slug = json["slug"] as? String {
@@ -1600,7 +1757,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                     self.controller?._isPanGestureEnabled = isPanGestureEnabled
                 }
             case "web_app_share_to_story":
-                if let json, let mediaUrl = json["media_url"] as? String {
+                if let json, let mediaUrl = json["media_url"] as? String, isAllowedBotMediaUrl(mediaUrl) {
                     let text = json["text"] as? String
                     let link = json["widget_link"] as? [String: Any]
                     
@@ -1650,7 +1807,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                             if let image = UIImage(data: data) {
                                 source = image
                             } else {
-                                let tempFile = TempBox.shared.tempFile(fileName: "image.mp4")
+                                let tempFile = EngineTempBox.shared.tempFile(fileName: "image.mp4")
                                 if let _ = try? data.write(to: URL(fileURLWithPath: tempFile.path), options: .atomic) {
                                     source = tempFile.path
                                 }
@@ -1719,6 +1876,17 @@ public final class WebAppController: ViewController, AttachmentContainable {
                     
                     self.openLocationSettings()
                 }
+            case "web_app_check_media_access":
+                self.checkMediaAccess()
+            case "web_app_request_media_access":
+                self.requestMediaAccess(camera: json?["camera"] as? Bool ?? false, microphone: json?["microphone"] as? Bool ?? false)
+            case "web_app_open_media_access_settings":
+                // The same screen as location access: the bot's profile holds all of its permissions.
+                if let lastTouchTimestamp = self.webView?.lastTouchTimestamp, currentTimestamp < lastTouchTimestamp + 10.0 {
+                    self.webView?.lastTouchTimestamp = nil
+
+                    self.openLocationSettings()
+                }
             case "web_app_send_prepared_message":
                 if let json, let id = json["id"] as? String {
                     self.sendPreparedMessage(id: id)
@@ -1751,7 +1919,8 @@ public final class WebAppController: ViewController, AttachmentContainable {
                             self.webView?.sendEvent(name: "device_storage_failed", data: data.string)
                             return
                         }
-                        let _ = self.context.engine.peers.setBotStorageValue(peerId: controller.botId, key: key, value: effectiveValue).start(error: { [weak self] error in
+                        let _ = (self.context.engine.peers.setBotStorageValue(peerId: controller.botId, key: key, value: effectiveValue)
+                        |> deliverOnMainQueue).start(error: { [weak self] error in
                             var errorValue = "UNKNOWN_ERROR"
                             if case .quotaExceeded = error {
                                 errorValue = "QUOTA_EXCEEDED"
@@ -1970,7 +2139,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
             let secondaryBackgroundColor = self.presentationData.theme.list.blocksBackgroundColor
             if let headerColor = self.headerColor {
                 color = headerColor
-                let textColor = headerColor.lightness > 0.5 ? UIColor(rgb: 0x000000) : UIColor(rgb: 0xffffff)
+                let textColor = webAppHeaderButtonsGlass(headerColor: headerColor).glyphColor
                 func calculateSecondaryAlpha(luminance: CGFloat, targetContrast: CGFloat) -> CGFloat {
                     let targetLuminance = luminance > 0.5 ? 0.0 : 1.0
                     let adaptiveAlpha = (luminance - targetLuminance + targetContrast) / targetContrast
@@ -2014,8 +2183,6 @@ public final class WebAppController: ViewController, AttachmentContainable {
             }
             
             controller.titleView?.updateTextColors(primary: primaryTextColor, secondary: secondaryTextColor, transition: transition)
-            controller.cancelButtonNode.updateColor(primaryTextColor, transition: transition)
-            controller.moreButtonNode.updateColor(primaryTextColor, transition: transition)
             transition.updateBackgroundColor(node: self.headerBackgroundNode, color: color ?? .clear)
             transition.updateBackgroundColor(node: self.topOverscrollNode, color: color ?? .clear)
         }
@@ -2306,62 +2473,74 @@ public final class WebAppController: ViewController, AttachmentContainable {
             guard let controller = self.controller, !self.dismissed else {
                 return
             }
-            let _ = (self.context.engine.messages.requestMiniAppButton(peerId: controller.botId, requestId: requestId)
+            let botId = controller.botId
+            let botName = controller.botName
+            let _ = (self.context.engine.messages.requestMiniAppButton(peerId: botId, requestId: requestId)
             |> deliverOnMainQueue).startStandalone(next: { [weak self] button in
-                guard let self, let button else {
+                guard let self, let controller = self.controller else {
                     return
                 }
-                switch button.action {
-                case let .requestPeer(peerType, buttonId, maxQuantity):
-                    let _ = maxQuantity
-                    
-                    switch peerType {
-                    case let .createBot(createBot):
-                        Task { @MainActor [weak self] in
-                            guard let self, let controller = self.controller else {
-                                return
-                            }
-                            let createBotScreen = await self.context.sharedContext.makeCreateBotScreen(
-                                context: self.context,
-                                parentBot: controller.botId,
-                                initialUsername: createBot.suggestedUsername,
-                                initialTitle: createBot.suggestedName,
-                                openAutomatically: false,
-                                completion: { [weak self] resultId in
-                                    guard let self, let controller = self.controller else {
-                                        return
-                                    }
-                                    if let resultId {
-                                        let _ = self.context.engine.peers.sendBotRequestedPeer(peerId: controller.botId, requestId: requestId, buttonId: buttonId, requestedPeerIds: [resultId]
-                                        ).startStandalone(error: { [weak self] _ in
-                                            guard let self else {
-                                                return
-                                            }
-                                            self.webView?.sendEvent(name: "requested_chat_failed", data: nil)
-                                        }, completed: { [weak self] in
-                                            guard let self else {
-                                                return
-                                            }
-                                            self.webView?.sendEvent(name: "requested_chat_sent", data: nil)
-                                        })
-                                    } else {
-                                        self.webView?.sendEvent(name: "requested_chat_failed", data: nil)
-                                    }
-                                }
-                            )
-                            if let createBotScreen, let navigationController = controller.getNavigationController() {
-                                navigationController.pushViewController(createBotScreen)
-                            }
-                        }
-                    case let .channel(channel):
-                        if channel.isCreator {
-                            
-                        }
-                    default:
-                        break
+                guard let button, case let .requestPeer(peerType, buttonId, maxQuantity) = button.action else {
+                    self.webView?.sendEvent(name: "requested_chat_failed", data: nil)
+                    return
+                }
+                
+                let sendRequestedPeers: ([EnginePeer.Id]) -> Void = { [weak self] peerIds in
+                    guard let self else {
+                        return
                     }
-                default:
-                    break
+                    guard !peerIds.isEmpty else {
+                        self.webView?.sendEvent(name: "requested_chat_failed", data: nil)
+                        return
+                    }
+                    let _ = (self.context.engine.peers.sendBotRequestedPeer(peerId: botId, requestId: requestId, buttonId: buttonId, requestedPeerIds: peerIds)
+                    |> deliverOnMainQueue).startStandalone(error: { [weak self] _ in
+                        self?.webView?.sendEvent(name: "requested_chat_failed", data: nil)
+                    }, completed: { [weak self] in
+                        self?.webView?.sendEvent(name: "requested_chat_sent", data: nil)
+                    })
+                }
+                
+                switch peerType {
+                case let .createBot(createBot):
+                    Task { @MainActor [weak self] in
+                        guard let self, let controller = self.controller else {
+                            return
+                        }
+                        let createBotScreen = await self.context.sharedContext.makeCreateBotScreen(
+                            context: self.context,
+                            parentBot: botId,
+                            initialUsername: createBot.suggestedUsername,
+                            initialTitle: createBot.suggestedName,
+                            openAutomatically: false,
+                            viaDeeplink: false,
+                            completion: { resultId in
+                                sendRequestedPeers(resultId.flatMap { [$0] } ?? [])
+                            }
+                        )
+                        if let createBotScreen, let navigationController = controller.getNavigationController() {
+                            navigationController.pushViewController(createBotScreen)
+                        } else {
+                            self.webView?.sendEvent(name: "requested_chat_failed", data: nil)
+                        }
+                    }
+                case .user, .group, .channel:
+                    self.context.sharedContext.openRequestedPeerSelection(
+                        context: self.context,
+                        botId: botId,
+                        botName: botName,
+                        peerType: peerType,
+                        maxQuantity: maxQuantity,
+                        push: { [weak controller] c in
+                            controller?.getNavigationController()?.pushViewController(c)
+                        },
+                        present: { [weak controller] c in
+                            controller?.present(c, in: .window(.root))
+                        },
+                        completion: { peerIds in
+                            sendRequestedPeers(peerIds)
+                        }
+                    )
                 }
             })
         }
@@ -2767,7 +2946,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 var effectiveIsAbsolute = false
                 let referenceFrame: CMAttitudeReferenceFrame
                 
-                if absolute && [.authorizedWhenInUse, .authorizedAlways].contains(CLLocationManager.authorizationStatus()) && CMMotionManager.availableAttitudeReferenceFrames().contains(.xTrueNorthZVertical) {
+                if absolute && [.authorizedWhenInUse, .authorizedAlways].contains(sharedLocationAuthorizationManager.authorizationStatus) && CMMotionManager.availableAttitudeReferenceFrames().contains(.xTrueNorthZVertical) {
                     referenceFrame = .xTrueNorthZVertical
                     effectiveIsAbsolute = true
                 } else if absolute && CMMotionManager.availableAttitudeReferenceFrames().contains(.xMagneticNorthZVertical) {
@@ -2921,10 +3100,17 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 title = self.presentationData.strings.WebApp_Download_Document
             }
             
-            let _ = combineLatest(queue: Queue.mainQueue(),
-                FileDownload.getFileSize(url: url),
-                self.context.engine.messages.checkBotDownload(botId: controller.botId, fileName: fileName, url: url)
-            ).start(next: { [weak self] fileSize, canDownload in
+            let _ = (self.context.engine.messages.checkBotDownload(botId: controller.botId, fileName: fileName, url: url)
+            |> mapToSignal { canDownload -> Signal<(Int64?, Bool), NoError> in
+                guard canDownload else {
+                    return .single((nil, false))
+                }
+                return FileDownload.getFileSize(url: url)
+                |> map { fileSize in
+                    return (fileSize, true)
+                }
+            }
+            |> deliverOnMainQueue).start(next: { [weak self] fileSize, canDownload in
                 guard let self else {
                     return
                 }
@@ -3003,7 +3189,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                         undoText: self.presentationData.strings.WebApp_Download_Cancel
                     )
                 },
-                completion: { [weak self] resultUrl, _ in
+                completion: { [weak self, controller] resultUrl, _ in
                     if let resultUrl, let self {
                         removeImpl?()
                         
@@ -3047,7 +3233,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                                 tooltip.dismissWithCommitAction()
                             }
                             
-                            let tempFile = TempBox.shared.file(path: resultUrl.absoluteString, fileName: fileName)
+                            let tempFile = EngineTempBox.shared.file(path: resultUrl.absoluteString, fileName: fileName)
                             let url = URL(fileURLWithPath: tempFile.path)
                             try? FileManager.default.copyItem(at: resultUrl, to: url)
                             
@@ -3192,7 +3378,9 @@ public final class WebAppController: ViewController, AttachmentContainable {
                         
                         if !byOutsideTap {
                             let _ = updateWebAppPermissionsStateInteractively(context: context, peerId: botId) { current in
-                                return WebAppPermissionsState(location: current?.location, emojiStatus: WebAppPermissionsState.EmojiStatus(isRequested: true))
+                                var state = current ?? .empty
+                                state.emojiStatus = WebAppPermissionsState.EmojiStatus(isRequested: true)
+                                return state
                             }.startStandalone()
                         }
                     }
@@ -3372,10 +3560,298 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 guard let self, let controller = self.controller, let peer else {
                     return
                 }
-                if let infoController = self.context.sharedContext.makePeerInfoController(context: self.context, updatedPresentationData: nil, peer: peer._asPeer(), mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
-                    controller.parentController()?.push(infoController)
+                // The node isn't on the main actor.
+                let context = self.context
+                Task { @MainActor [weak controller] in
+                    context.sharedContext.pushPeerInfoController(context: context, peer: peer, source: controller, push: { infoController in
+                        controller?.parentController()?.push(infoController)
+                    })
                 }
             })
+        }
+        
+        /// A mini app's camera / microphone access for a `getUserMedia` call: asked per bot with our own alert (instead
+        /// of WebKit's per-origin prompt) while undecided, remembered in `WebAppPermissionsState` and switchable in the
+        /// bot's profile. `completion` is called once.
+        fileprivate func requestMediaCaptureAccess(kind: WebAppMediaPermissionKind, completion: @escaping (Bool) -> Void) {
+            guard let controller = self.controller else {
+                completion(false)
+                return
+            }
+            let _ = (webAppPermissionsState(context: self.context, peerId: controller.botId)
+            |> take(1)
+            |> deliverOnMainQueue).start(next: { [weak self] state in
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                
+                // A denial (in the alert or in the bot's profile) is final: it is not asked again, the bot's profile
+                // is where it is switched back on.
+                let isDenied: (WebAppPermissionsState.MediaAccess?) -> Bool = { access in
+                    if let access, access.isRequested, !access.isAllowed {
+                        return true
+                    }
+                    return false
+                }
+                if (kind.includesCamera && isDenied(state?.camera)) || (kind.includesMicrophone && isDenied(state?.microphone)) {
+                    completion(false)
+                    return
+                }
+                
+                let requestCamera = kind.includesCamera && state?.camera?.isAllowed != true
+                let requestMicrophone = kind.includesMicrophone && state?.microphone?.isAllowed != true
+                
+                let pendingKind: WebAppMediaPermissionKind
+                switch (requestCamera, requestMicrophone) {
+                case (true, true):
+                    pendingKind = .cameraAndMicrophone
+                case (true, false):
+                    pendingKind = .camera
+                case (false, true):
+                    pendingKind = .microphone
+                case (false, false):
+                    self.authorizeSystemMediaAccess(kind: kind, completion: completion)
+                    return
+                }
+                
+                self.presentMediaAccessAlert(kind: pendingKind, completion: { [weak self] result in
+                    guard let self, result == true else {
+                        completion(false)
+                        return
+                    }
+                    self.authorizeSystemMediaAccess(kind: kind, completion: completion)
+                })
+            })
+        }
+        
+        /// Our alert asking to let the bot use the camera and / or the microphone. The answer is remembered before
+        /// `completion` is called (once): a dismissal is a denial, nil means the alert could not be shown (one is
+        /// already on screen) and nothing was decided.
+        private func presentMediaAccessAlert(kind: WebAppMediaPermissionKind, completion: @escaping (Bool?) -> Void) {
+            guard let controller = self.controller, !self.isMediaAccessAlertPresented else {
+                completion(nil)
+                return
+            }
+            self.isMediaAccessAlertPresented = true
+            
+            let context = self.context
+            let botId = controller.botId
+            let _ = (context.engine.data.get(
+                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
+                TelegramEngine.EngineData.Item.Peer.Peer(id: botId)
+            )
+            |> deliverOnMainQueue).start(next: { [weak self] accountPeer, botPeer in
+                guard let self, let controller = self.controller, let accountPeer, let botPeer else {
+                    self?.isMediaAccessAlertPresented = false
+                    completion(nil)
+                    return
+                }
+                let alertController = webAppMediaPermissionAlertController(
+                    context: context,
+                    accountPeer: accountPeer,
+                    botPeer: botPeer,
+                    kind: kind,
+                    completion: { [weak self] result in
+                        self?.isMediaAccessAlertPresented = false
+                        
+                        let _ = (updateWebAppPermissionsStateInteractively(context: context, peerId: botId) { current in
+                            var state = current ?? .empty
+                            if kind.includesCamera {
+                                state.camera = WebAppPermissionsState.MediaAccess(isRequested: true, isAllowed: result)
+                            }
+                            if kind.includesMicrophone {
+                                state.microphone = WebAppPermissionsState.MediaAccess(isRequested: true, isAllowed: result)
+                            }
+                            return state
+                        }
+                        |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
+                            if result {
+                                self?.presentMediaAccessGrantedToast(kind: kind, botPeer: botPeer)
+                            }
+                            completion(result)
+                        })
+                    }
+                )
+                controller.present(alertController, in: .window(.root))
+            })
+        }
+        
+        private func updateMediaAccessStatuses(_ statuses: WebAppMediaAccessStatuses, notify: Bool) {
+            let previous = self.mediaAccessStatuses
+            self.mediaAccessStatuses = statuses
+            guard let previous, previous != statuses else {
+                return
+            }
+            // Access taken away while the mini app captures: the capture stops at once.
+            if #available(iOS 15.0, *) {
+                if previous.camera == .granted && statuses.camera != .granted {
+                    self.webView?.setCameraCaptureState(.none, completionHandler: nil)
+                }
+                if previous.microphone == .granted && statuses.microphone != .granted {
+                    self.webView?.setMicrophoneCaptureState(.none, completionHandler: nil)
+                }
+            }
+            if notify && !self.isRequestingMediaAccess {
+                self.webView?.sendEvent(name: "media_access_changed", data: JSON(dictionary: statuses.eventData)?.string)
+            }
+        }
+        
+        fileprivate func checkMediaAccess() {
+            guard let controller = self.controller else {
+                return
+            }
+            let _ = (webAppPermissionsState(context: self.context, peerId: controller.botId)
+            |> take(1)
+            |> deliverOnMainQueue).start(next: { [weak self] state in
+                guard let self else {
+                    return
+                }
+                var data = currentWebAppMediaAccessStatuses(state: state).eventData
+                data["supported"] = true
+                self.webView?.sendEvent(name: "media_access_checked", data: JSON(dictionary: data)?.string)
+            })
+        }
+        
+        /// `web_app_request_media_access`: answered with exactly one `media_access_requested`. Only requested devices
+        /// that were never decided are asked about; with none of those, or with an alert already on screen, the
+        /// current statuses are the answer.
+        fileprivate func requestMediaAccess(camera: Bool, microphone: Bool) {
+            guard let controller = self.controller else {
+                return
+            }
+            let context = self.context
+            let botId = controller.botId
+            
+            let sendCurrentStatuses: (Bool) -> Void = { [weak self] endRequest in
+                let _ = (webAppPermissionsState(context: context, peerId: botId)
+                |> take(1)
+                |> deliverOnMainQueue).start(next: { state in
+                    guard let self else {
+                        return
+                    }
+                    let statuses = currentWebAppMediaAccessStatuses(state: state)
+                    if endRequest {
+                        self.isRequestingMediaAccess = false
+                    }
+                    if !self.isRequestingMediaAccess {
+                        // The answer carries these statuses, so they are not reported as a change as well.
+                        self.updateMediaAccessStatuses(statuses, notify: false)
+                    }
+                    self.webView?.sendEvent(name: "media_access_requested", data: JSON(dictionary: statuses.eventData)?.string)
+                })
+            }
+            
+            let _ = (webAppPermissionsState(context: context, peerId: botId)
+            |> take(1)
+            |> deliverOnMainQueue).start(next: { [weak self] state in
+                guard let self else {
+                    return
+                }
+                let statuses = currentWebAppMediaAccessStatuses(state: state)
+                let requestCamera = camera && statuses.camera == .notRequested
+                let requestMicrophone = microphone && statuses.microphone == .notRequested
+                
+                let pendingKind: WebAppMediaPermissionKind
+                switch (requestCamera, requestMicrophone) {
+                case (true, true):
+                    pendingKind = .cameraAndMicrophone
+                case (true, false):
+                    pendingKind = .camera
+                case (false, true):
+                    pendingKind = .microphone
+                case (false, false):
+                    sendCurrentStatuses(false)
+                    return
+                }
+                
+                guard !self.isRequestingMediaAccess && !self.isMediaAccessAlertPresented else {
+                    sendCurrentStatuses(false)
+                    return
+                }
+                self.isRequestingMediaAccess = true
+                let finish: () -> Void = {
+                    sendCurrentStatuses(true)
+                }
+                self.presentMediaAccessAlert(kind: pendingKind, completion: { [weak self] result in
+                    guard let self, result == true else {
+                        finish()
+                        return
+                    }
+                    // The system's own prompt comes before the answer, so that the answer carries the final statuses.
+                    self.authorizeSystemMediaAccess(kind: pendingKind, completion: { _ in
+                        finish()
+                    })
+                })
+            })
+        }
+        
+        private func presentMediaAccessGrantedToast(kind: WebAppMediaPermissionKind, botPeer: EnginePeer) {
+            guard let controller = self.controller else {
+                return
+            }
+            let context = self.context
+            let botId = botPeer.id
+            let text: String
+            switch kind {
+            case .camera:
+                text = self.presentationData.strings.WebApp_CameraPermission_Succeed(botPeer.compactDisplayTitle).string
+            case .microphone:
+                text = self.presentationData.strings.WebApp_MicrophonePermission_Succeed(botPeer.compactDisplayTitle).string
+            case .cameraAndMicrophone:
+                text = self.presentationData.strings.WebApp_CameraMicrophonePermission_Succeed(botPeer.compactDisplayTitle).string
+            }
+            let resultController = UndoOverlayController(
+                presentationData: self.presentationData,
+                content: .invitedToVoiceChat(context: context, peer: botPeer, title: nil, text: text, action: self.presentationData.strings.WebApp_LocationPermission_Undo, duration: 5.0),
+                elevatedLayout: true,
+                action: { action in
+                    if case .undo = action {
+                        let _ = updateWebAppPermissionsStateInteractively(context: context, peerId: botId) { current in
+                            var state = current ?? .empty
+                            if kind.includesCamera {
+                                state.camera = WebAppPermissionsState.MediaAccess(isRequested: true, isAllowed: false)
+                            }
+                            if kind.includesMicrophone {
+                                state.microphone = WebAppPermissionsState.MediaAccess(isRequested: true, isAllowed: false)
+                            }
+                            return state
+                        }.startStandalone()
+                    }
+                    return true
+                }
+            )
+            controller.present(resultController, in: .window(.root))
+        }
+        
+        /// The system's own camera / microphone authorization, after the bot has been allowed: camera first, then microphone.
+        private func authorizeSystemMediaAccess(kind: WebAppMediaPermissionKind, completion: @escaping (Bool) -> Void) {
+            let context = self.context
+            let present: (ViewController, Any?) -> Void = { [weak self] c, a in
+                self?.controller?.present(c, in: .window(.root), with: a)
+            }
+            let openSettings: () -> Void = {
+                context.sharedContext.applicationBindings.openSettings()
+            }
+            if kind.includesCamera {
+                DeviceAccess.authorizeAccess(to: .camera(.video), presentationData: self.presentationData, present: present, openSettings: openSettings, { [weak self] granted in
+                    guard let self, granted else {
+                        completion(false)
+                        return
+                    }
+                    if kind.includesMicrophone {
+                        self.authorizeSystemMediaAccess(kind: .microphone, completion: completion)
+                    } else {
+                        completion(true)
+                    }
+                })
+            } else if kind.includesMicrophone {
+                DeviceAccess.authorizeAccess(to: .microphone(.video), presentationData: self.presentationData, present: present, openSettings: openSettings, { granted in
+                    completion(granted)
+                })
+            } else {
+                completion(false)
+            }
         }
         
         fileprivate func checkLocation() {
@@ -3490,7 +3966,11 @@ public final class WebAppController: ViewController, AttachmentContainable {
                                             elevatedLayout: true,
                                             action: { action in
                                                 if case .undo = action {
-                                                    
+                                                    let _ = updateWebAppPermissionsStateInteractively(context: context, peerId: botId) { current in
+                                                        var state = current ?? .empty
+                                                        state.location = WebAppPermissionsState.Location(isRequested: true, isAllowed: false)
+                                                        return state
+                                                    }.startStandalone()
                                                 }
                                                 return true
                                             }
@@ -3506,7 +3986,9 @@ public final class WebAppController: ViewController, AttachmentContainable {
                                         self.webView?.sendEvent(name: "location_requested", data: JSON(dictionary: data)?.string)
                                     }
                                     let _ = updateWebAppPermissionsStateInteractively(context: context, peerId: botId) { current in
-                                        return WebAppPermissionsState(location: WebAppPermissionsState.Location(isRequested: true, isAllowed: result), emojiStatus: current?.emojiStatus)
+                                        var state = current ?? .empty
+                                        state.location = WebAppPermissionsState.Location(isRequested: true, isAllowed: result)
+                                        return state
                                     }.start()
                                 }
                             )
@@ -3523,16 +4005,15 @@ public final class WebAppController: ViewController, AttachmentContainable {
     }
     
     private var titleView: WebAppTitleView?
-    fileprivate let cancelButtonNode: WebAppCancelButtonNode
-    fileprivate let moreButtonNode: MoreButtonNode
-    private var cancelBarButtonNode: BarComponentHostNode?
-    private var moreBarButtonNode: BarComponentHostNode?
-    private let moreButtonPlayOnce = ActionSlot<Void>()
+    /// The "…" in the bar's own platter, as the chat's; drawn in the bar's button colour (`updateNavigationBarTheme`).
+    private let moreBarButton: MoreHeaderButton
+    /// Whether the bar's left item is its back button (the app shows one) rather than its close button.
+    private var leftItemIsBack: Bool?
     
     private let context: AccountContext
     public let source: WebAppParameters.Source
-    private let peerId: PeerId
-    public let botId: PeerId
+    private let peerId: EnginePeer.Id
+    public let botId: EnginePeer.Id
     fileprivate let botName: String
     fileprivate let botVerified: Bool
     fileprivate let botAppSettings: BotAppSettings?
@@ -3543,10 +4024,13 @@ public final class WebAppController: ViewController, AttachmentContainable {
     private let payload: String?
     private let buttonText: String?
     private let forceHasSettings: Bool
+    private let isOnramp: Bool
     private let keepAliveSignal: Signal<Never, KeepWebViewError>?
-    private let replyToMessageId: MessageId?
+    private let replyToMessageId: EngineMessage.Id?
     private let threadId: Int64?
     public var isFullscreen: Bool
+    private var sameOrigin: Bool
+    private var pendingExternalUrl: String?
     
     private var presentationData: PresentationData
     fileprivate let updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?
@@ -3561,7 +4045,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
     
     public var verifyAgeCompletion: ((Int) -> Void)?
     
-    public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, params: WebAppParameters, replyToMessageId: MessageId?, threadId: Int64?) {
+    public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, params: WebAppParameters, replyToMessageId: EngineMessage.Id?, threadId: Int64?) {
         self.context = context
         self.source = params.source
         self.peerId = params.peerId
@@ -3576,10 +4060,12 @@ public final class WebAppController: ViewController, AttachmentContainable {
         self.payload = params.payload
         self.buttonText = params.buttonText
         self.forceHasSettings = params.forceHasSettings
+        self.isOnramp = params.isOnramp
         self.keepAliveSignal = params.keepAliveSignal
         self.replyToMessageId = replyToMessageId
         self.threadId = threadId
         self.isFullscreen = params.isFullscreen
+        self.sameOrigin = params.sameOrigin
         
         self.updatedPresentationData = updatedPresentationData
         
@@ -3588,29 +4074,29 @@ public final class WebAppController: ViewController, AttachmentContainable {
         presentationData = presentationData.withUpdated(theme: updatedTheme)
         self.presentationData = presentationData
         
-        self.cancelButtonNode = WebAppCancelButtonNode(theme: self.presentationData.theme, strings: self.presentationData.strings)
+        let navigationBarPresentationData = NavigationBarPresentationData(theme: NavigationBarTheme(rootControllerTheme: self.presentationData.theme), strings: NavigationBarStrings(back: "", close: "", more: ""))
+        self.moreBarButton = MoreHeaderButton(color: navigationBarPresentationData.theme.buttonColor)
+        self.moreBarButton.isUserInteractionEnabled = true
         
-        self.moreButtonNode = MoreButtonNode(theme: self.presentationData.theme)
-        self.moreButtonNode.iconNode.enqueueState(.more, animated: false)
-        
-        let navigationBarPresentationData = NavigationBarPresentationData(theme: NavigationBarTheme(rootControllerTheme: self.presentationData.theme), strings: NavigationBarStrings(back: "", close: ""))
         super.init(navigationBarPresentationData: navigationBarPresentationData)
         
         self.statusBar.statusBarStyle = self.presentationData.theme.rootController.statusBarStyle.style
         self.automaticallyControlPresentationContextLayout = false
+        // A mini app sheet opens to the whole screen beside iPhone Duo's status island (unfolded portrait).
+        self.fillsScreenBesideStatusIsland = true
         
-        if case .attachMenu = self.source {
-            
-        } else {
-            self.navigationItem.leftBarButtonItem = UIBarButtonItem(customDisplayNode: self.cancelButtonNode)
-            self.navigationItem.leftBarButtonItem?.action = #selector(self.cancelPressed)
-            self.navigationItem.leftBarButtonItem?.target = self
-            
-            if !self.isVerifyAgeBot {
-                self.navigationItem.rightBarButtonItem = UIBarButtonItem(customDisplayNode: self.moreButtonNode)
-                self.navigationItem.rightBarButtonItem?.action = #selector(self.moreButtonPressed)
-                self.navigationItem.rightBarButtonItem?.target = self
+        // The bar's own buttons, as on every screen on it: close or back on the left (`updateNavigationButtons`), and the
+        // "…" on the right (none for the age verification bot).
+        self.moreBarButton.setContent(.more(MoreHeaderButton.optionsCircleImage(color: navigationBarPresentationData.theme.buttonColor)))
+        self.moreBarButton.contextAction = { [weak self] sourceNode, gesture in
+            guard let self else {
+                return
             }
+            self.morePressed(view: self.navigationBar?.navigationButtonContextContainer(sourceView: sourceNode.view) ?? sourceNode.view, gesture: gesture)
+        }
+        self.moreBarButton.addTarget(self, action: #selector(self.moreButtonPressed), forControlEvents: .touchUpInside)
+        if !self.isVerifyAgeBot {
+            self.navigationItem.rightBarButtonItem = UIBarButtonItem(customDisplayNode: self.moreBarButton)
         }
         
         self.navigationItem.backBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)
@@ -3622,12 +4108,6 @@ public final class WebAppController: ViewController, AttachmentContainable {
             self.titleView = titleView
         }
         
-        self.moreButtonNode.action = { [weak self] _, gesture in
-            if let strongSelf = self {
-                strongSelf.morePressed(view: strongSelf.moreButtonNode.contextSourceNode.view, gesture: gesture)
-            }
-        }
-        
         self.presentationDataDisposable = ((updatedPresentationData?.signal ?? context.sharedContext.presentationData)
         |> deliverOnMainQueue).start(next: { [weak self] presentationData in
             if let strongSelf = self {
@@ -3637,9 +4117,6 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 
                 strongSelf.updateNavigationBarTheme(transition: .immediate)
                 strongSelf.titleView?.theme = presentationData.theme
-
-                strongSelf.cancelButtonNode.theme = presentationData.theme
-                strongSelf.moreButtonNode.theme = presentationData.theme
                 
                 if strongSelf.isNodeLoaded {
                     strongSelf.controllerNode.updatePresentationData(presentationData)
@@ -3677,79 +4154,27 @@ public final class WebAppController: ViewController, AttachmentContainable {
         self.presentationDataDisposable?.dispose()
     }
     
+    /// The bar's left item: its close button, or its back button while the app shows one (`web_app_setup_back_button`).
+    /// Set only when that changes, since a new item lays the bar out again.
     private func updateNavigationButtons() {
-        if case .attachMenu = self.source {
-            let barButtonSize = CGSize(width: 44.0, height: 44.0)
-            let closeComponent: AnyComponentWithIdentity<Empty> = AnyComponentWithIdentity(
-                id: "close",
-                component: AnyComponent(GlassBarButtonComponent(
-                    size: barButtonSize,
-                    backgroundColor: self.presentationData.theme.rootController.navigationBar.glassBarButtonBackgroundColor,
-                    isDark: self.presentationData.theme.overallDarkAppearance,
-                    state: .generic,
-                    component: AnyComponentWithIdentity(id: self.controllerNode.hasBackButton ? "back" : "close", component: AnyComponent(
-                        BundleIconComponent(
-                            name: self.controllerNode.hasBackButton ? "Navigation/Back" : "Navigation/Close",
-                            tintColor: self.presentationData.theme.chat.inputPanel.panelControlColor
-                        )
-                    )),
-                    action: { [weak self] _ in
-                        self?.cancelPressed()
-                    }
-                ))
-            )
-            
-            let moreComponent: AnyComponentWithIdentity<Empty> = AnyComponentWithIdentity(
-                id: "more",
-                component: AnyComponent(GlassBarButtonComponent(
-                    size: barButtonSize,
-                    backgroundColor: self.presentationData.theme.rootController.navigationBar.glassBarButtonBackgroundColor,
-                    isDark: self.presentationData.theme.overallDarkAppearance,
-                    state: .generic,
-                    component: AnyComponentWithIdentity(id: "more", component: AnyComponent(
-                        LottieComponent(
-                            content: LottieComponent.AppBundleContent(
-                                name: "anim_morewide"
-                            ),
-                            color: self.presentationData.theme.chat.inputPanel.panelControlColor,
-                            size: CGSize(width: 34.0, height: 34.0),
-                            playOnce: self.moreButtonPlayOnce
-                        )
-                    )),
-                    action: { [weak self] view in
-                        self?.morePressed(view: view, gesture: nil)
-                        self?.moreButtonPlayOnce.invoke(Void())
-                    }
-                ))
-            )
-            
-            let cancelButtonNode: BarComponentHostNode
-            if let current = self.cancelBarButtonNode {
-                cancelButtonNode = current
-                cancelButtonNode.component = closeComponent
-            } else {
-                cancelButtonNode = BarComponentHostNode(component: closeComponent, size: barButtonSize)
-                self.cancelBarButtonNode = cancelButtonNode
-                self.navigationItem.leftBarButtonItem = UIBarButtonItem(customDisplayNode: cancelButtonNode)
-            }
-            
-            let moreButtonNode: BarComponentHostNode
-            if let current = self.moreBarButtonNode {
-                moreButtonNode = current
-                moreButtonNode.component = moreComponent
-            } else {
-                moreButtonNode = BarComponentHostNode(component: moreComponent, size: barButtonSize)
-                self.moreBarButtonNode = moreButtonNode
-                self.navigationItem.rightBarButtonItem = UIBarButtonItem(customDisplayNode: moreButtonNode)
-            }
+        let isBack = self.controllerNode.hasBackButton
+        guard self.leftItemIsBack != isBack else {
+            return
         }
-            
-        self.cancelButtonNode.setState(self.controllerNode.hasBackButton ? .back : .cancel, animated: true)
+        let animated = self.leftItemIsBack != nil
+        self.leftItemIsBack = isBack
+        if isBack {
+            self.navigationItem.setLeftBarButton(UIBarButtonItem(backButtonAppearanceWithTitle: self.presentationData.strings.Common_Back, target: self, action: #selector(self.cancelPressed)), animated: animated)
+        } else {
+            self.navigationItem.setLeftBarButton(UIBarButtonItem(title: "___close", style: .plain, target: self, action: #selector(self.cancelPressed)), animated: animated)
+        }
     }
     
     private var isVerifyAgeBot: Bool {
         if let ageBotUsername = self.context.currentAppConfiguration.with({ $0 }).data?["verify_age_bot_username"] as? String {
-            return self.botAddress == ageBotUsername
+            if self.botAddress == ageBotUsername {
+                return true
+            }
         }
         return false
     }
@@ -3788,34 +4213,35 @@ public final class WebAppController: ViewController, AttachmentContainable {
     fileprivate func updateNavigationBarTheme(transition: ContainedViewLayoutTransition) {
         let navigationBarPresentationData: NavigationBarPresentationData
         if let backgroundColor = self.controllerNode.headerColor, let textColor = self.controllerNode.headerPrimaryTextColor {
+            let buttonsGlass = webAppHeaderButtonsGlass(headerColor: backgroundColor)
             navigationBarPresentationData = NavigationBarPresentationData(
                 theme: NavigationBarTheme(
-                    overallDarkAppearance: false,
+                    overallDarkAppearance: buttonsGlass.isDark,
                     buttonColor: textColor,
                     disabledButtonColor: textColor,
                     primaryTextColor: textColor,
-                    backgroundColor: backgroundColor,
-                    enableBackgroundBlur: true,
-                    separatorColor: UIColor(rgb: 0x000000, alpha: 0.25),
                     badgeBackgroundColor: .clear,
-                    badgeStrokeColor: .clear,
                     badgeTextColor: .clear,
+                    edgeEffectColor: backgroundColor,
                     accentButtonColor: self.presentationData.theme.list.itemCheckColors.fillColor,
-                    accentForegroundColor: self.presentationData.theme.list.itemCheckColors.foregroundColor
+                    accentDisabledButtonColor: self.presentationData.theme.chat.inputPanel.panelControlDisabledColor,
+                    accentForegroundColor: self.presentationData.theme.list.itemCheckColors.foregroundColor,
+                    glassTintColor: buttonsGlass.tintColor
                 ),
-                strings: NavigationBarStrings(back: "", close: "")
+                strings: NavigationBarStrings(back: "", close: "", more: "")
             )
         } else {
             navigationBarPresentationData = NavigationBarPresentationData(
                 theme: NavigationBarTheme(rootControllerTheme: self.presentationData.theme),
-                strings: NavigationBarStrings(back: "", close: "")
+                strings: NavigationBarStrings(back: "", close: "", more: "")
             )
         }
         self.navigationBar?.updatePresentationData(navigationBarPresentationData, transition: .immediate)
+        self.moreBarButton.updateColor(color: navigationBarPresentationData.theme.buttonColor)
     }
     
     @objc fileprivate func cancelPressed() {
-        if case .back = self.cancelButtonNode.state {
+        if self.controllerNode.hasBackButton {
             self.controllerNode.sendBackButtonEvent()
         } else {
             self.requestDismiss {
@@ -3825,7 +4251,8 @@ public final class WebAppController: ViewController, AttachmentContainable {
     }
     
     @objc fileprivate func moreButtonPressed() {
-        self.moreButtonNode.buttonPressed()
+        self.moreBarButton.play()
+        self.moreBarButton.contextAction?(self.moreBarButton.containerNode, nil)
     }
     
     @objc fileprivate func morePressed(view: UIView, gesture: ContextGesture?) {
@@ -3865,8 +4292,9 @@ public final class WebAppController: ViewController, AttachmentContainable {
         )
         |> map { [weak self] attachMenuBots, botPeer, botCommands, privacyPolicyUrl, activeDownloadProgress -> ContextController.Items in
             var items: [ContextMenuItem] = []
+            let displayFullMenu = self?.isOnramp == false
             
-            if let activeDownload, let progress = activeDownloadProgress {
+            if displayFullMenu, let activeDownload, let progress = activeDownloadProgress {
                 let isActive = progress < 1.0 - .ulpOfOne
                 let progressString: String
                 if isActive {
@@ -3893,7 +4321,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
             }
             
             let attachMenuBot = attachMenuBots.first(where: { $0.peer.id == botId && !$0.flags.contains(.notActivated) })
-            if hasSettings {
+            if displayFullMenu && hasSettings {
                 items.append(.action(ContextMenuActionItem(text: presentationData.strings.WebApp_Settings, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Settings"), color: theme.contextMenu.primaryColor)
                 }, action: { [weak self] c, _ in
@@ -3905,7 +4333,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 })))
             }
             
-            if peerId != botId {
+            if displayFullMenu && peerId != botId {
                 items.append(.action(ContextMenuActionItem(text: presentationData.strings.WebApp_OpenBot, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Bots"), color: theme.contextMenu.primaryColor)
                 }, action: { [weak self] c, _ in
@@ -3930,7 +4358,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 })))
             }
             
-            if let addressName = botPeer?.addressName {
+            if displayFullMenu, let addressName = botPeer?.addressName {
                 items.append(.action(ContextMenuActionItem(text: presentationData.strings.WebApp_Share, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.contextMenu.primaryColor)
                 }, action: { [weak self] c, _ in
@@ -3939,7 +4367,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                     guard let self else {
                         return
                     }
-                    let shareController = context.sharedContext.makeShareController(context: context, params: ShareControllerParams(subject: .url("https://t.me/\(addressName)?profile"), actionCompleted: { [weak self] in
+                    let shareController = context.sharedContext.makeShareScreen(context: context, params: ShareControllerParams(subject: .url("https://t.me/\(addressName)?profile"), actionCompleted: { [weak self] in
                         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
                         self?.present(UndoOverlayController(presentationData: presentationData, content: .linkCopied(title: nil, text: presentationData.strings.Conversation_LinkCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), in: .window(.root))
                     }))
@@ -3947,15 +4375,17 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 })))
             }
             
-            items.append(.action(ContextMenuActionItem(text: presentationData.strings.WebApp_ReloadPage, icon: { theme in
-                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Reload"), color: theme.contextMenu.primaryColor)
-            }, action: { [weak self] c, _ in
-                c?.dismiss(completion: nil)
-                
-                self?.controllerNode.webView?.reload()
-            })))
+            if displayFullMenu {
+                items.append(.action(ContextMenuActionItem(text: presentationData.strings.WebApp_ReloadPage, icon: { theme in
+                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Reload"), color: theme.contextMenu.primaryColor)
+                }, action: { [weak self] c, _ in
+                    c?.dismiss(completion: nil)
+                    
+                    self?.controllerNode.webView?.reload()
+                })))
+            }
             
-            if let _ = self?.appName {
+            if displayFullMenu, let _ = self?.appName {
                 items.append(.action(ContextMenuActionItem(text: presentationData.strings.WebApp_AddToHomeScreen, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/AddSquare"), color: theme.contextMenu.primaryColor)
                 }, action: { [weak self] c, _ in
@@ -3976,7 +4406,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 
                 let context = self.context
                 let _ = (cachedWebAppTermsPage(context: context)
-                |> deliverOnMainQueue).startStandalone(next: { resolvedUrl in
+                |> deliverOnMainQueue).startStandalone(next: { [weak self] resolvedUrl in
                     context.sharedContext.openResolvedUrl(resolvedUrl, context: context, urlContext: .generic, navigationController: navigationController, forceExternal: true, forceUpdate: false, openPeer: { peer, navigation in
                     }, sendFile: nil, sendSticker: nil, sendEmoji: nil, requestMessageActionUrlAuth: nil, joinVoiceChat: nil, present: { [weak self] c, arguments in
                         self?.push(c)
@@ -3996,7 +4426,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 (self.parentController() as? AttachmentController)?.minimizeIfNeeded()
                 if let privacyPolicyUrl {
                     self.context.sharedContext.openExternalUrl(context: self.context, urlContext: .generic, url: privacyPolicyUrl, forceExternal: false, presentationData: self.presentationData, navigationController: self.getNavigationController(), dismissInput: {})
-                } else if let botCommands, botCommands.contains(where: { $0.text == "privacy" }) {
+                } else if displayFullMenu, let botCommands, botCommands.contains(where: { $0.text == "privacy" }) {
                     let _ = enqueueMessages(account: self.context.account, peerId: self.botId, messages: [.message(text: "/privacy", attributes: [], inlineStickers: [:], mediaReference: nil, threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])]).startStandalone()
                     
                     if let botPeer, let navigationController = self.getNavigationController() {
@@ -4007,7 +4437,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
                 }
             })))
                         
-            if let _ = attachMenuBot, [.attachMenu, .settings, .generic].contains(source) {
+            if displayFullMenu, let _ = attachMenuBot, [.attachMenu, .settings, .generic].contains(source) {
                 items.append(.action(ContextMenuActionItem(text: presentationData.strings.WebApp_RemoveBot, textColor: .destructive, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor)
                 }, action: { [weak self] c, _ in
@@ -4049,10 +4479,18 @@ public final class WebAppController: ViewController, AttachmentContainable {
     override public func loadDisplayNode() {
         self.displayNode = Node(context: self.context, controller: self)
         
-        self.navigationBar?.updateBackgroundAlpha(0.0, transition: .immediate)
+        self.navigationBar?.setBackdropAlpha(0.0, transition: .immediate)
         self.updateTabBarAlpha(1.0, .immediate)
     }
     
+    public func loadExternal(url: String) {
+        if self.isNodeLoaded {
+            self.controllerNode.loadExternal(url: url)
+        } else {
+            self.pendingExternalUrl = url
+        }
+    }
+
     public func isContainerPanningUpdated(_ isPanning: Bool) {
         self.controllerNode.isContainerPanningUpdated(isPanning)
     }
@@ -4096,23 +4534,18 @@ public final class WebAppController: ViewController, AttachmentContainable {
     
     public func requestDismiss(completion: @escaping () -> Void) {
         if self.controllerNode.needDismissConfirmation {
-            let actionSheet = ActionSheetController(presentationData: self.presentationData)
-            actionSheet.setItemGroups([
-                ActionSheetItemGroup(items: [
-                    ActionSheetTextItem(title: self.presentationData.strings.WebApp_CloseConfirmation),
-                    ActionSheetButtonItem(title: self.presentationData.strings.WebApp_CloseAnyway, color: .destructive, action: { [weak actionSheet] in
-                        actionSheet?.dismissAnimated()
-                        
+            let alertController = textAlertController(
+                context: self.context,
+                title: nil,
+                text: self.presentationData.strings.WebApp_CloseConfirmation,
+                actions: [
+                    TextAlertAction(type: .genericAction, title: self.presentationData.strings.Common_Cancel, action: {}),
+                    TextAlertAction(type: .destructiveAction, title: self.presentationData.strings.WebApp_CloseAnyway, action: {
                         completion()
                     })
-                ]),
-                ActionSheetItemGroup(items: [
-                    ActionSheetButtonItem(title: self.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                        actionSheet?.dismissAnimated()
-                    })
-                ])
-            ])
-            self.present(actionSheet, in: .window(.root))
+                ]
+            )
+            self.present(alertController, in: .window(.root))
         } else {
             completion()
         }
@@ -4179,7 +4612,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
         configuration.rect = CGRect(origin: .zero, size: webView.frame.size)
 
         let imageView = UIImageView()
-        imageView.frame = CGRect(origin: .zero, size: webView.frame.size)
+        imageView.frame = CGRect(origin: CGPoint(x: webView.frame.minX, y: 0.0), size: webView.frame.size)
         webView.takeSnapshot(with: configuration, completionHandler: { image, _ in
             imageView.image = image
         })
@@ -4230,7 +4663,7 @@ private final class WebAppContextReferenceContentSource: ContextReferenceContent
     }
     
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
-        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }
 
@@ -4247,20 +4680,24 @@ public func standaloneWebAppController(
     didDismiss: @escaping () -> Void = {},
     getNavigationController: @escaping () -> NavigationController? = { return nil },
     getSourceRect: (() -> CGRect?)? = nil,
-    verifyAgeCompletion: ((Int) -> Void)? = nil
+    verifyAgeCompletion: ((Int) -> Void)? = nil,
+    onControllerCreated: @escaping (WebAppController) -> Void = { _ in }
 ) -> ViewController {
     let controller = AttachmentController(
         context: context,
         updatedPresentationData: updatedPresentationData,
+        style: .glass,
         chatLocation: .peer(id: params.peerId),
         buttons: [.standalone],
         initialButton: .standalone,
         fromMenu: params.source == .menu,
         hasTextInput: false,
         isFullSize: params.fullSize,
+        roundsTopCornersInRegularLayout: params.isOnramp,
         makeEntityInputView: {
         return nil
     })
+    controller.animateAppearance = params.isOnramp
     controller.requestController = { _, present in
         let webAppController = WebAppController(context: context, updatedPresentationData: updatedPresentationData, params: params, replyToMessageId: nil, threadId: threadId)
         webAppController.openUrl = openUrl
@@ -4268,6 +4705,7 @@ public func standaloneWebAppController(
         webAppController.getNavigationController = getNavigationController
         webAppController.requestSwitchInline = requestSwitchInline
         webAppController.verifyAgeCompletion = verifyAgeCompletion
+        onControllerCreated(webAppController)
         present(webAppController, webAppController.mediaPickerContext)
         return true
     }
