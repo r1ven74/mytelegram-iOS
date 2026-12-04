@@ -8,7 +8,9 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    # Xcode 27 (required by versions.json) ships only on the xcode-27 image;
+    # macos-26 tops out at Xcode 26.6.
+    runs-on: xcode-27
     timeout-minutes: 360
     permissions:
       contents: write
@@ -22,8 +24,22 @@ jobs:
       - name: Set active Xcode path
         run: |
           XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
-          sudo xcode-select -s /Applications/Xcode_$XCODE_VERSION.app/Contents/Developer
+          if [ -d "/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer" ]; then
+            DEV_DIR="/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          else
+            # image may ship a different 27.x than versions.json pins
+            DEV_DIR=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)/Contents/Developer
+          fi
+          if [ ! -d "$DEV_DIR" ]; then
+            echo "No Xcode 27 found; installed Xcodes:"; ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          echo "Selecting $DEV_DIR (versions.json pins Xcode $XCODE_VERSION)"
+          sudo xcode-select -s "$DEV_DIR"
           xcodebuild -version
+          # Xcode 27 images don't always ship the Metal toolchain; Bazel's
+          # shader rules need it (xcodebuild -downloadComponent MetalToolchain).
+          xcodebuild -downloadComponent MetalToolchain || true
 
       - name: Restore Bazel cache
         uses: actions/cache@v4
