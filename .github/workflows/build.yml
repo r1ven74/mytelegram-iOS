@@ -21,6 +21,30 @@ jobs:
           submodules: 'recursive'
           fetch-depth: '0'
 
+      - name: Re-sign fake provisioning profiles
+        # The profiles in fake-codesigning were signed by Apple; after we bump
+        # their ExpirationDate the CMS signature no longer verifies and
+        # `openssl smime -verify -noverify` (BuildConfiguration.py / rules_apple)
+        # fails. Re-sign them with the self-signed certificate from
+        # fake-codesigning/certs (same key the signing step uses).
+        run: |
+          python3 - <<'PY'
+          import os, sys, shutil
+          sys.path.insert(0, 'build-system/Make')
+          import GenerateProfiles
+
+          profiles = os.path.abspath('build-system/fake-codesigning/profiles')
+          certs = os.path.abspath('build-system/fake-codesigning/certs')
+          tmp = '/tmp/resigned-profiles'
+          shutil.rmtree(tmp, ignore_errors=True)
+          os.makedirs(tmp)
+          GenerateProfiles.generate_provisioning_profiles(
+              source_path=profiles, destination_path=tmp, certs_path=certs)
+          for name in sorted(os.listdir(tmp)):
+              shutil.copyfile(os.path.join(tmp, name), os.path.join(profiles, name))
+          print('Resigned {} profiles'.format(len(os.listdir(tmp))))
+          PY
+
       - name: Set active Xcode path
         run: |
           XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
